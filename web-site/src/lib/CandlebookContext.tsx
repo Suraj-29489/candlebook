@@ -126,6 +126,9 @@ export function CandlebookProvider({
     localStore.defaultPreferences()
   );
   const [hasDrivePermission, setHasDrivePermission] = useState(false);
+  const [isGoogleAuthReady, setIsGoogleAuthReady] = useState(() =>
+    drive.isGoogleAuthConfigured()
+  );
   const [entries, setEntries] = useState<JournalEntry[]>([]);
   const [tags, setTags] = useState<JournalTag[]>([]);
   const [images, setImages] = useState<JournalImageRecord[]>([]);
@@ -245,6 +248,9 @@ export function CandlebookProvider({
 
       const serverSession = await drive.fetchServerGoogleSession();
       if (!mounted) return;
+      setIsGoogleAuthReady(
+        serverSession.configured || drive.isGoogleAuthConfigured()
+      );
 
       let activeProfile: UserProfile;
       let tokenActive = false;
@@ -695,7 +701,7 @@ export function CandlebookProvider({
     profile,
     isGuest: profile.isGuest,
     isSignedIn: !profile.isGuest,
-    isGoogleAuthReady: drive.isGoogleAuthConfigured(),
+    isGoogleAuthReady,
     hasDrivePermission,
     preferences,
     entries,

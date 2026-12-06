@@ -27,9 +27,30 @@ export function getGoogleOAuthCredentials(): {
   clientSecret: string;
 } {
   return {
-    clientId: process.env.NEXT_PUBLIC_GOOGLE_WEB_CLIENT_ID?.trim() || '',
-    clientSecret: process.env.GOOGLE_CLIENT_SECRET?.trim() || '',
+    clientId:
+      process.env.NEXT_PUBLIC_GOOGLE_WEB_CLIENT_ID?.trim() ||
+      process.env.GOOGLE_WEB_CLIENT_ID?.trim() ||
+      process.env.GOOGLE_CLIENT_ID?.trim() ||
+      '',
+    clientSecret:
+      process.env.GOOGLE_CLIENT_SECRET?.trim() ||
+      process.env.GOOGLE_OAUTH_CLIENT_SECRET?.trim() ||
+      '',
   };
+}
+
+export function formatMissingOAuthEnvMessage(
+  clientId: string,
+  clientSecret: string
+): string {
+  const missing: string[] = [];
+  if (!clientId) missing.push('NEXT_PUBLIC_GOOGLE_WEB_CLIENT_ID');
+  if (!clientSecret) missing.push('GOOGLE_CLIENT_SECRET');
+  const varsList = missing.join(' and ');
+  if (process.env.VERCEL === '1') {
+    return `Missing ${varsList} in Vercel Project Settings → Environment Variables (enable for Production & Preview, then Redeploy).`;
+  }
+  return `Missing ${varsList} in web-site/.env.local.`;
 }
 
 export function getOriginFromRequest(req: NextRequest): string {

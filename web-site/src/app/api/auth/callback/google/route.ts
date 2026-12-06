@@ -1,6 +1,7 @@
 import { NextRequest, NextResponse } from 'next/server';
 import {
   DRIVE_FILE_SCOPE,
+  formatMissingOAuthEnvMessage,
   getGoogleOAuthCredentials,
   getGoogleRedirectUri,
   getOriginFromRequest,
@@ -38,7 +39,7 @@ export async function GET(req: NextRequest) {
   if (!clientId || !clientSecret) {
     return NextResponse.redirect(
       `${origin}/auth?oauth_error=${encodeURIComponent(
-        'OAuth server credentials missing in web-site/.env.local'
+        formatMissingOAuthEnvMessage(clientId, clientSecret)
       )}`
     );
   }

@@ -1,6 +1,7 @@
 import crypto from 'crypto';
 import { NextRequest, NextResponse } from 'next/server';
 import {
+  formatMissingOAuthEnvMessage,
   getGoogleOAuthCredentials,
   getGoogleRedirectUri,
   getOriginFromRequest,
@@ -16,7 +17,7 @@ export async function GET(req: NextRequest) {
   if (!clientId || !clientSecret) {
     return NextResponse.redirect(
       `${origin}/auth?oauth_error=${encodeURIComponent(
-        'Missing NEXT_PUBLIC_GOOGLE_WEB_CLIENT_ID or GOOGLE_CLIENT_SECRET in web-site/.env.local'
+        formatMissingOAuthEnvMessage(clientId, clientSecret)
       )}`
     );
   }
