@@ -188,6 +188,20 @@ class RenderSynchronizedRuledLines extends RenderProxyBox {
         math.max(1.0, size.width - sample.localOrigin.dx),
       );
 
+      final childDims = <PlaceholderDimensions>[];
+      if (plainText.contains('\uFFFC')) {
+        para.visitChildren((childNode) {
+          if (childNode is RenderBox && childNode.hasSize) {
+            childDims.add(
+              PlaceholderDimensions(
+                size: childNode.size,
+                alignment: PlaceholderAlignment.bottom,
+              ),
+            );
+          }
+        });
+      }
+
       final tp = TextPainter(
         text: para.text,
         textAlign: para.textAlign,
@@ -198,20 +212,32 @@ class RenderSynchronizedRuledLines extends RenderProxyBox {
         maxLines: para.maxLines,
         textWidthBasis: para.textWidthBasis,
         textHeightBehavior: para.textHeightBehavior,
-      )..layout(maxWidth: maxWidth);
+      );
+      if (childDims.isNotEmpty) {
+        tp.setPlaceholderDimensions(childDims);
+      }
 
-      final lines = tp.computeLineMetrics();
-      if (lines.isEmpty) {
+      try {
+        tp.layout(maxWidth: maxWidth);
+        final lines = tp.computeLineMetrics();
+        if (lines.isEmpty) {
+          final baseline = para.computeDistanceToActualBaseline(
+            TextBaseline.alphabetic,
+          );
+          rawRuleYs.add(paraTop + baseline + _baselineGap);
+        } else {
+          for (final lm in lines) {
+            rawRuleYs.add(paraTop + lm.baseline + _baselineGap);
+          }
+        }
+      } catch (_) {
         final baseline = para.computeDistanceToActualBaseline(
           TextBaseline.alphabetic,
         );
         rawRuleYs.add(paraTop + baseline + _baselineGap);
-      } else {
-        for (final lm in lines) {
-          rawRuleYs.add(paraTop + lm.baseline + _baselineGap);
-        }
+      } finally {
+        tp.dispose();
       }
-      tp.dispose();
     }
 
     // Deduplicate rules that sit within 4px of each other (e.g. inline badges)

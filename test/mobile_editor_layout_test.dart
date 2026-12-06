@@ -160,4 +160,73 @@ void main() {
       },
     );
   }
+
+  testWidgets(
+    'JournalEditorScreen safely sanitizes Website Quill v2 deltas with rgb colors, custom divider, and sizes',
+    (tester) async {
+      tester.view.physicalSize = const Size(412, 915);
+      tester.view.devicePixelRatio = 1.0;
+      addTearDown(tester.view.resetPhysicalSize);
+
+      final db = AppDatabase.forTesting(NativeDatabase.memory());
+      final repo = JournalRepository(localStore: LocalJournalStore(db));
+      await repo.saveEntry(
+        userId: 'local-guest',
+        entryDate: DateTime(2026, 12, 4),
+        title: '',
+        mood: 'Calm',
+        contentJson: jsonEncode({
+          'version': 2,
+          'delta': [
+            {
+              'insert': 'so today was nfp day i tradsferred 100 then addd more 39',
+              'attributes': {
+                'background': 'rgb(246, 223, 159)',
+                'color': 'rgb(67, 40, 21)',
+                'size': '16px',
+              },
+            },
+            {
+              'insert': '\n',
+              'attributes': {'header': '2'},
+            },
+            {
+              'insert': {'candlebook_divider': true},
+            },
+            {
+              'insert': {'unknown_paste_embed': {'foo': 'bar'}},
+            },
+            {'insert': '\n'},
+          ],
+          'canvasImages': [],
+        }),
+        plainText: 'so today was nfp day i tradsferred 100 then addd more 39',
+        triggerSync: false,
+      );
+
+      await tester.pumpWidget(
+        ProviderScope(
+          overrides: [
+            journalRepositoryProvider.overrideWithValue(repo),
+          ],
+          child: MaterialApp(
+            theme: AppTheme.lightTheme(),
+            localizationsDelegates: const [
+              FlutterQuillLocalizations.delegate,
+            ],
+            home: const JournalEditorScreen(dateKey: '2026-12-04'),
+          ),
+        ),
+      );
+      await tester.pumpAndSettle(const Duration(milliseconds: 250));
+
+      expect(tester.takeException(), isNull);
+      expect(find.byType(ErrorWidget), findsNothing);
+      expect(find.byType(QuillEditor), findsOneWidget);
+      expect(find.textContaining('nfp day', findRichText: true), findsOneWidget);
+
+      await tester.pumpWidget(const SizedBox.shrink());
+      await tester.pump(const Duration(milliseconds: 50));
+    },
+  );
 }

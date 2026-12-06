@@ -112,7 +112,9 @@ class GalleryScreen extends ConsumerWidget {
                             final dateKey = dateKeys[idx];
                             final dayImages = grouped[dateKey]!;
                             final date = JournalDateUtils.fromDateKey(dateKey);
-                            final entry = entryById[dayImages.first.entryId]!;
+                            final entry = entryById[dayImages.first.entryId] ??
+                                entryByImageId[dayImages.first.id];
+                            if (entry == null) return const SizedBox.shrink();
 
                             return Padding(
                               padding: const EdgeInsets.only(bottom: 22),

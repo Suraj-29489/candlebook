@@ -2,6 +2,7 @@ import 'dart:async';
 import 'dart:math' as math;
 import 'package:file_picker/file_picker.dart';
 import 'package:flutter/foundation.dart';
+import 'package:flutter/scheduler.dart';
 import 'package:flutter_quill/flutter_quill.dart';
 import 'package:flutter_quill/quill_delta.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
@@ -69,6 +70,7 @@ class _JournalEditorScreenState extends ConsumerState<JournalEditorScreen> {
   double _scrollOffset = 0.0;
   bool _showSectionTemplates = false;
   int _editorRevision = 0;
+  int _controllerGeneration = 0;
 
   final _imagePicker = ImagePicker();
 
@@ -138,11 +140,15 @@ class _JournalEditorScreenState extends ConsumerState<JournalEditorScreen> {
 
     final doc = _safeQuillDocument(decodedDoc.deltaOps);
 
-    _quillController.dispose();
+    final previousController = _quillController;
     _quillController = QuillController(
       document: doc,
       selection: const TextSelection.collapsed(offset: 0),
     )..addListener(_onQuillChanged);
+    _controllerGeneration++;
+    SchedulerBinding.instance.addPostFrameCallback((_) {
+      previousController.dispose();
+    });
 
     _titleController.removeListener(_onDocumentEdited);
     _titleController.text = existing?.title ?? '';
@@ -165,8 +171,9 @@ class _JournalEditorScreenState extends ConsumerState<JournalEditorScreen> {
 
   Document _safeQuillDocument(List<dynamic> deltaOps) {
     try {
-      if (deltaOps.isNotEmpty) {
-        return Document.fromJson(deltaOps);
+      final sanitized = NotebookDocumentCodec.sanitizeDeltaOps(deltaOps);
+      if (sanitized.isNotEmpty) {
+        return Document.fromJson(sanitized);
       }
     } catch (_) {}
     return Document();
@@ -319,11 +326,15 @@ class _JournalEditorScreenState extends ConsumerState<JournalEditorScreen> {
     if (!mounted) return;
     final decoded = NotebookDocumentCodec.decode(updated.contentJson);
     _quillController.removeListener(_onQuillChanged);
-    _quillController.dispose();
+    final previousController = _quillController;
     _quillController = QuillController(
       document: _safeQuillDocument(decoded.deltaOps),
       selection: const TextSelection.collapsed(offset: 0),
     )..addListener(_onQuillChanged);
+    _controllerGeneration++;
+    SchedulerBinding.instance.addPostFrameCallback((_) {
+      previousController.dispose();
+    });
     _titleController.text = updated.title;
 
     setState(() {
@@ -1701,6 +1712,9 @@ class _JournalEditorScreenState extends ConsumerState<JournalEditorScreen> {
                                                           ),
                                                         ),
                                                         child: QuillEditor(
+                                                          key: ValueKey(
+                                                            'quill_${widget.dateKey}_$_controllerGeneration',
+                                                          ),
                                                           controller:
                                                               _quillController,
                                                           focusNode:
@@ -1729,6 +1743,8 @@ class _JournalEditorScreenState extends ConsumerState<JournalEditorScreen> {
                                                               linePitch:
                                                                   linePitch,
                                                             ),
+                                                            unknownEmbedBuilder:
+                                                                const _UnknownNotebookEmbedBuilder(),
                                                             embedBuilders: [
                                                               NotebookImageEmbedBuilder(
                                                                 onResize:
@@ -2536,5 +2552,20 @@ class _ToolbarPipe extends StatelessWidget {
       margin: EdgeInsets.symmetric(horizontal: compact ? 4 : 6),
       color: AppColors.warmDivider,
     );
+  }
+}
+
+class _UnknownNotebookEmbedBuilder extends EmbedBuilder {
+  const _UnknownNotebookEmbedBuilder();
+
+  @override
+  String get key => 'unknown';
+
+  @override
+  bool get expanded => true;
+
+  @override
+  Widget build(BuildContext context, EmbedContext embedContext) {
+    return const SizedBox.shrink();
   }
 }
