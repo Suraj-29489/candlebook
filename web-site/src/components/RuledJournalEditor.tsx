@@ -388,7 +388,7 @@ export function RuledJournalEditor({ dateKey }: { dateKey: string }) {
       if (existingImgRec) {
         await replaceImageBytes(
           existingImgRec,
-          result.dataUrl,
+          result.blob,
           result.width,
           result.height
         );
@@ -410,7 +410,7 @@ export function RuledJournalEditor({ dateKey }: { dateKey: string }) {
 
     const added = await addImage({
       entryId: ensuredEntry.id,
-      dataUrl: result.dataUrl,
+      blobOrDataUrl: result.blob,
       width: result.width,
       height: result.height,
       filename: result.filename,

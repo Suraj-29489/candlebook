@@ -236,10 +236,47 @@ class _InlineNotebookImageCardState
                               ),
                             )
                           : _bytes != null
-                              ? Image.memory(
-                                  _bytes!,
-                                  fit: BoxFit.contain,
-                                  gaplessPlayback: true,
+                              ? GestureDetector(
+                                  onTap: () {
+                                    final bytes = _bytes;
+                                    if (bytes == null) return;
+                                    showDialog<void>(
+                                      context: context,
+                                      builder: (ctx) => Dialog.fullscreen(
+                                        backgroundColor: AppColors.darkEspresso
+                                            .withValues(alpha: 0.94),
+                                        child: Stack(
+                                          children: [
+                                            Center(
+                                              child: InteractiveViewer(
+                                                maxScale: 5.0,
+                                                child: Image.memory(
+                                                  bytes,
+                                                  fit: BoxFit.contain,
+                                                ),
+                                              ),
+                                            ),
+                                            Positioned(
+                                              top: 16,
+                                              right: 16,
+                                              child: IconButton.filled(
+                                                onPressed: () =>
+                                                    Navigator.of(ctx).pop(),
+                                                icon: const Icon(
+                                                    Icons.close_rounded),
+                                              ),
+                                            ),
+                                          ],
+                                        ),
+                                      ),
+                                    );
+                                  },
+                                  child: Image.memory(
+                                    _bytes!,
+                                    cacheWidth: 900,
+                                    fit: BoxFit.contain,
+                                    gaplessPlayback: true,
+                                  ),
                                 )
                               : AspectRatio(
                                   aspectRatio: 16 / 9,

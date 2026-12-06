@@ -292,20 +292,79 @@ export async function upsertImageRecord(
   return record;
 }
 
-export async function saveImageBytes(imageId: string, base64DataUrl: string): Promise<void> {
+async function dataUrlToBlob(dataUrl: string): Promise<Blob> {
+  const res = await fetch(dataUrl);
+  return res.blob();
+}
+
+async function blobToDataUrl(blob: Blob): Promise<string> {
+  return new Promise((resolve) => {
+    const reader = new FileReader();
+    reader.onloadend = () => resolve(String(reader.result || ''));
+    reader.onerror = () => resolve('');
+    reader.readAsDataURL(blob);
+  });
+}
+
+export async function saveImageBlob(
+  imageId: string,
+  blobOrDataUrl: Blob | string
+): Promise<void> {
+  const db = await openDb();
+  if (!db) {
+    const dataUrl =
+      typeof blobOrDataUrl === 'string'
+        ? blobOrDataUrl
+        : await blobToDataUrl(blobOrDataUrl);
+    await idbPut(
+      STORES.imageBlobs,
+      { id: imageId, dataUrl },
+      imageId
+    );
+    return;
+  }
+  const blob =
+    typeof blobOrDataUrl === 'string'
+      ? await dataUrlToBlob(blobOrDataUrl)
+      : blobOrDataUrl;
   await idbPut(
     STORES.imageBlobs,
-    { id: imageId, dataUrl: base64DataUrl },
+    { id: imageId, blob },
     imageId
   );
 }
 
-export async function getImageDataUrl(imageId: string): Promise<string | null> {
-  const rec = await idbGet<{ id: string; dataUrl: string }>(
+export async function saveImageBytes(
+  imageId: string,
+  blobOrDataUrl: Blob | string
+): Promise<void> {
+  return saveImageBlob(imageId, blobOrDataUrl);
+}
+
+export async function getImageBlob(imageId: string): Promise<Blob | null> {
+  const rec = await idbGet<{ id: string; blob?: Blob; dataUrl?: string }>(
     STORES.imageBlobs,
     imageId
   );
-  return rec?.dataUrl ?? null;
+  if (!rec) return null;
+  if (rec.blob instanceof Blob) return rec.blob;
+  if (rec.dataUrl) {
+    return dataUrlToBlob(rec.dataUrl);
+  }
+  return null;
+}
+
+export async function getImageDataUrl(imageId: string): Promise<string | null> {
+  const rec = await idbGet<{ id: string; blob?: Blob; dataUrl?: string }>(
+    STORES.imageBlobs,
+    imageId
+  );
+  if (!rec) return null;
+  if (rec.dataUrl) return rec.dataUrl;
+  if (rec.blob instanceof Blob) {
+    return blobToDataUrl(rec.blob);
+  }
+  return null;
 }
 
 export async function deleteImageRecord(

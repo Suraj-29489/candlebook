@@ -84,7 +84,7 @@ interface CandlebookContextValue {
   deleteTag: (tag: JournalTag) => Promise<void>;
   addImage: (opts: {
     entryId: string;
-    dataUrl: string;
+    blobOrDataUrl: Blob | string;
     width: number;
     height: number;
     filename: string | null;
@@ -92,7 +92,7 @@ interface CandlebookContextValue {
   }) => Promise<JournalImageRecord>;
   replaceImageBytes: (
     image: JournalImageRecord,
-    dataUrl: string,
+    blobOrDataUrl: Blob | string,
     width: number,
     height: number
   ) => Promise<JournalImageRecord>;
@@ -141,6 +141,7 @@ export function CandlebookProvider({
   const syncingRef = useRef(false);
   const profileRef = useRef<UserProfile>(profile);
   const prefsRef = useRef<AppPreferencesState>(preferences);
+  const objectUrlsRef = useRef<Map<string, string>>(new Map());
 
   useEffect(() => {
     profileRef.current = profile;
@@ -149,6 +150,18 @@ export function CandlebookProvider({
   useEffect(() => {
     prefsRef.current = preferences;
   }, [preferences]);
+
+  useEffect(() => {
+    const urlsMap = objectUrlsRef.current;
+    return () => {
+      for (const u of urlsMap.values()) {
+        if (u.startsWith('blob:')) {
+          URL.revokeObjectURL(u);
+        }
+      }
+      urlsMap.clear();
+    };
+  }, []);
 
   const loadLocalCollection = useCallback(async (userId: string) => {
     const [nextEntries, nextTags, nextImages] = await Promise.all([
@@ -160,10 +173,27 @@ export function CandlebookProvider({
     setTags(nextTags);
     setImages(nextImages);
 
+    const activeIds = new Set(nextImages.map((im) => im.id));
+    for (const [id, oldUrl] of objectUrlsRef.current.entries()) {
+      if (!activeIds.has(id)) {
+        if (oldUrl.startsWith('blob:')) URL.revokeObjectURL(oldUrl);
+        objectUrlsRef.current.delete(id);
+      }
+    }
+
     const urls: Record<string, string> = {};
     for (const img of nextImages) {
-      const url = await localStore.getImageDataUrl(img.id);
-      if (url) urls[img.id] = url;
+      const cached = objectUrlsRef.current.get(img.id);
+      if (cached) {
+        urls[img.id] = cached;
+        continue;
+      }
+      const blob = await localStore.getImageBlob(img.id);
+      if (blob) {
+        const objUrl = URL.createObjectURL(blob);
+        objectUrlsRef.current.set(img.id, objUrl);
+        urls[img.id] = objUrl;
+      }
     }
     setImageDataUrls(urls);
   }, []);
@@ -320,10 +350,14 @@ export function CandlebookProvider({
   const loadImageUrl = useCallback(
     async (imageId: string): Promise<string | null> => {
       if (imageDataUrls[imageId]) return imageDataUrls[imageId];
-      const url = await localStore.getImageDataUrl(imageId);
-      if (url) {
-        setImageDataUrls((prev) => ({ ...prev, [imageId]: url }));
-        return url;
+      const existing = objectUrlsRef.current.get(imageId);
+      if (existing) return existing;
+      const blob = await localStore.getImageBlob(imageId);
+      if (blob) {
+        const objUrl = URL.createObjectURL(blob);
+        objectUrlsRef.current.set(imageId, objUrl);
+        setImageDataUrls((prev) => ({ ...prev, [imageId]: objUrl }));
+        return objUrl;
       }
       return null;
     },
@@ -463,7 +497,16 @@ export function CandlebookProvider({
         ...opts,
         userId: profileRef.current.id,
       });
-      setImageDataUrls((prev) => ({ ...prev, [rec.id]: opts.dataUrl }));
+      const url =
+        opts.blobOrDataUrl instanceof Blob
+          ? URL.createObjectURL(opts.blobOrDataUrl)
+          : opts.blobOrDataUrl;
+      const prevUrl = objectUrlsRef.current.get(rec.id);
+      if (prevUrl && prevUrl.startsWith('blob:')) {
+        URL.revokeObjectURL(prevUrl);
+      }
+      objectUrlsRef.current.set(rec.id, url);
+      setImageDataUrls((prev) => ({ ...prev, [rec.id]: url }));
       await loadLocalCollection(profileRef.current.id);
       return rec;
     },
@@ -473,14 +516,23 @@ export function CandlebookProvider({
   const replaceImageBytes = useCallback<
     CandlebookContextValue['replaceImageBytes']
   >(
-    async (image, dataUrl, width, height) => {
+    async (image, blobOrDataUrl, width, height) => {
       const rec = await syncEngine.updateImageBytes(
         image,
-        dataUrl,
+        blobOrDataUrl,
         width,
         height
       );
-      setImageDataUrls((prev) => ({ ...prev, [rec.id]: dataUrl }));
+      const url =
+        blobOrDataUrl instanceof Blob
+          ? URL.createObjectURL(blobOrDataUrl)
+          : blobOrDataUrl;
+      const prevUrl = objectUrlsRef.current.get(rec.id);
+      if (prevUrl && prevUrl.startsWith('blob:')) {
+        URL.revokeObjectURL(prevUrl);
+      }
+      objectUrlsRef.current.set(rec.id, url);
+      setImageDataUrls((prev) => ({ ...prev, [rec.id]: url }));
       await loadLocalCollection(profileRef.current.id);
       return rec;
     },

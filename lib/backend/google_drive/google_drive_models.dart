@@ -1,5 +1,6 @@
 import 'dart:convert';
 import 'dart:typed_data';
+import 'package:candlebook/core/utilities/chart_media_compressor.dart';
 import 'package:candlebook/features/journal_editor/models/notebook_document_codec.dart';
 import 'package:candlebook/shared/models/journal_entry_model.dart';
 import 'package:candlebook/shared/models/journal_image_model.dart';
@@ -233,20 +234,22 @@ class CandlebookBackupCodec {
             },
           )
           .toList(),
-      'images': images
-          .map(
-            (img) => {
-              'id': img.id,
-              'driveFileName': '${img.id}.png',
-              'originalFilename': img.originalFilename ?? 'chart_crop.png',
-              'width': img.width,
-              'height': img.height,
-              'displayWidth': img.displayWidth,
-              if (embedImageBytes && img.localBytes != null)
-                'base64Png': base64Encode(img.localBytes!),
-            },
-          )
-          .toList(),
+      'images': images.map((img) {
+        final fmt = img.localBytes != null
+            ? ChartMediaCompressor.detectImageFormat(img.localBytes!)
+            : (mimeType: 'image/webp', extension: 'webp');
+        return {
+          'id': img.id,
+          'driveFileName': '${img.id}.${fmt.extension}',
+          'originalFilename':
+              img.originalFilename ?? 'chart_crop.${fmt.extension}',
+          'width': img.width,
+          'height': img.height,
+          'displayWidth': img.displayWidth,
+          if (embedImageBytes && img.localBytes != null)
+            'base64Png': base64Encode(img.localBytes!),
+        };
+      }).toList(),
     };
   }
 

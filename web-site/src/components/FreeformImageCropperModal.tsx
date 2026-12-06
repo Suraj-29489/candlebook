@@ -10,6 +10,7 @@ import {
 } from 'lucide-react';
 
 export interface CroppedImageResult {
+  blob: Blob;
   dataUrl: string;
   width: number;
   height: number;
@@ -89,7 +90,7 @@ export function FreeformImageCropperModal({
               });
 
         const img = await loadImageElement(srcUrl);
-        const maxDim = 1800;
+        const maxDim = 1920;
         let targetW = img.naturalWidth;
         let targetH = img.naturalHeight;
         if (targetW > maxDim || targetH > maxDim) {
@@ -163,8 +164,34 @@ export function FreeformImageCropperModal({
     const ctx = canvas.getContext('2d');
     if (!ctx) return null;
     ctx.drawImage(img, left, top, cw, ch, 0, 0, cw, ch);
+
+    const blob = await new Promise<Blob>((resolve) => {
+      canvas.toBlob(
+        (b) => {
+          if (b) {
+            resolve(b);
+            return;
+          }
+          canvas.toBlob(
+            (pngBlob) => resolve(pngBlob ?? new Blob()),
+            'image/png'
+          );
+        },
+        'image/webp',
+        0.9
+      );
+    });
+
+    const dataUrl = await new Promise<string>((resolve) => {
+      const reader = new FileReader();
+      reader.onloadend = () => resolve(String(reader.result || ''));
+      reader.onerror = () => resolve(canvas.toDataURL('image/png'));
+      reader.readAsDataURL(blob);
+    });
+
     return {
-      dataUrl: canvas.toDataURL('image/png'),
+      blob,
+      dataUrl,
       width: cw,
       height: ch,
       filename,

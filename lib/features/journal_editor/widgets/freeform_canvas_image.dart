@@ -271,10 +271,46 @@ class _FreeformCanvasImageState extends ConsumerState<FreeformCanvasImage> {
                           ),
                         )
                       else if (_bytes != null)
-                        Image.memory(
-                          _bytes!,
-                          fit: item.lockAspect ? BoxFit.contain : BoxFit.fill,
-                          gaplessPlayback: true,
+                        GestureDetector(
+                          onDoubleTap: () {
+                            final bytes = _bytes;
+                            if (bytes == null) return;
+                            showDialog<void>(
+                              context: context,
+                              builder: (ctx) => Dialog.fullscreen(
+                                backgroundColor:
+                                    AppColors.darkEspresso.withValues(alpha: 0.94),
+                                child: Stack(
+                                  children: [
+                                    Center(
+                                      child: InteractiveViewer(
+                                        maxScale: 5.0,
+                                        child: Image.memory(
+                                          bytes,
+                                          fit: BoxFit.contain,
+                                        ),
+                                      ),
+                                    ),
+                                    Positioned(
+                                      top: 16,
+                                      right: 16,
+                                      child: IconButton.filled(
+                                        onPressed: () =>
+                                            Navigator.of(ctx).pop(),
+                                        icon: const Icon(Icons.close_rounded),
+                                      ),
+                                    ),
+                                  ],
+                                ),
+                              ),
+                            );
+                          },
+                          child: Image.memory(
+                            _bytes!,
+                            cacheWidth: 900,
+                            fit: item.lockAspect ? BoxFit.contain : BoxFit.fill,
+                            gaplessPlayback: true,
+                          ),
                         )
                       else
                         Container(

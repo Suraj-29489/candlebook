@@ -5,6 +5,7 @@ import 'package:uuid/uuid.dart';
 import 'package:candlebook/backend/google_drive/google_drive_auth_client.dart';
 import 'package:candlebook/backend/google_drive/google_drive_models.dart';
 import 'package:candlebook/backend/repositories/journal_repository.dart';
+import 'package:candlebook/core/utilities/chart_media_compressor.dart';
 import 'package:candlebook/core/utilities/date_utils.dart';
 import 'package:candlebook/shared/models/journal_entry_model.dart';
 import 'package:candlebook/shared/models/journal_image_model.dart';
@@ -109,6 +110,7 @@ class GoogleDriveService {
           .toList();
 
       final entryImages = await repo.getImagesForEntry(entry.id);
+      final hydratedImages = <JournalImageRecord>[];
       if (entryImages.isNotEmpty) {
         final imagesFolderId = imagesFolderCache[entry.entryDateKey] ??=
             await _findOrCreateFolder(
@@ -119,14 +121,19 @@ class GoogleDriveService {
 
         for (final img in entryImages) {
           final bytes = await repo.resolveImageBytes(img);
-          if (bytes == null || bytes.isEmpty) continue;
+          if (bytes == null || bytes.isEmpty) {
+            hydratedImages.add(img);
+            continue;
+          }
+          final fmt = ChartMediaCompressor.detectImageFormat(bytes);
           await _upsertMultipartFile(
             token: token,
-            name: '${img.id}.png',
+            name: '${img.id}.${fmt.extension}',
             parentId: imagesFolderId,
-            mimeType: 'image/png',
+            mimeType: fmt.mimeType,
             bytes: bytes,
           );
+          hydratedImages.add(img.copyWith(localBytes: bytes));
           uploadedImageCount++;
         }
       }
@@ -134,7 +141,7 @@ class GoogleDriveService {
       final jsonContent = CandlebookBackupCodec.encodeSingleEntry(
         entry: entry,
         resolvedTags: resolvedTags,
-        images: entryImages,
+        images: hydratedImages.isEmpty ? entryImages : hydratedImages,
       );
 
       await _upsertMultipartFile(
@@ -342,7 +349,9 @@ class GoogleDriveService {
         Uint8List? bytes = existingImg?.localBytes;
         if (bytes == null || bytes.isEmpty) {
           final remoteRef = remoteImageMap[imgMeta.driveFileName] ??
-              remoteImageMap['${imgMeta.id}.png'];
+              remoteImageMap['${imgMeta.id}.webp'] ??
+              remoteImageMap['${imgMeta.id}.png'] ??
+              remoteImageMap['${imgMeta.id}.jpg'];
           if (remoteRef != null) {
             bytes = await _downloadBinaryFile(
               token: token,
@@ -353,14 +362,17 @@ class GoogleDriveService {
           }
         }
         if (bytes != null && bytes.isNotEmpty) {
+          final fmt = ChartMediaCompressor.detectImageFormat(bytes);
           await repo.upsertRestoredImage(
             JournalImageRecord(
               id: imgMeta.id,
               userId: userId,
               entryId: targetEntryId,
-              storagePath: '$userId/$targetEntryId/${imgMeta.id}.png',
+              storagePath:
+                  '$userId/$targetEntryId/${imgMeta.id}.${fmt.extension}',
               localBytes: bytes,
-              originalFilename: imgMeta.originalFilename ?? 'chart_crop.png',
+              originalFilename:
+                  imgMeta.originalFilename ?? 'chart_crop.${fmt.extension}',
               width: imgMeta.width,
               height: imgMeta.height,
               displayWidth: imgMeta.displayWidth,

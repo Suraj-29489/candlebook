@@ -4,6 +4,7 @@ import 'package:material_ui/material_ui.dart';
 import 'package:image/image.dart' as img;
 import 'package:candlebook/core/theme/app_colors.dart';
 import 'package:candlebook/core/theme/app_theme.dart';
+import 'package:candlebook/core/utilities/chart_media_compressor.dart';
 import 'package:candlebook/shared/widgets/paper_background.dart';
 
 class CroppedImageResult {
@@ -158,7 +159,7 @@ class _FreeformImageCropperDialogState
     });
   }
 
-  CroppedImageResult? _buildCroppedResult() {
+  Future<CroppedImageResult?> _buildCroppedResult() async {
     final source = _workingImage;
     if (source == null) return null;
 
@@ -189,7 +190,7 @@ class _FreeformImageCropperDialogState
       width: cropW,
       height: cropH,
     );
-    const maxCropDim = 1440;
+    const maxCropDim = 1920;
     if (cropped.width > maxCropDim || cropped.height > maxCropDim) {
       if (cropped.width >= cropped.height) {
         cropped = img.copyResize(
@@ -205,7 +206,14 @@ class _FreeformImageCropperDialogState
         );
       }
     }
-    final compact = _encodeCompactChartImage(cropped);
+
+    final pngBytes = Uint8List.fromList(img.encodePng(cropped, level: 6));
+    final compact = await ChartMediaCompressor.compressChartScreenshot(
+      pngBytes,
+      targetWidth: cropped.width,
+      targetHeight: cropped.height,
+      quality: 90,
+    );
     return CroppedImageResult(
       bytes: compact,
       width: cropped.width,
@@ -214,33 +222,23 @@ class _FreeformImageCropperDialogState
     );
   }
 
-  /// Compresses cropped chart screenshots cleanly for phone SQLite & Drive storage.
-  Uint8List _encodeCompactChartImage(img.Image target) {
-    final jpgBytes = Uint8List.fromList(img.encodeJpg(target, quality: 84));
-    if (target.hasAlpha) {
-      final pngBytes = Uint8List.fromList(img.encodePng(target, level: 9));
-      return pngBytes.length <= jpgBytes.length * 1.15 ? pngBytes : jpgBytes;
-    }
-    return jpgBytes;
-  }
-
-  void _togglePreview() {
+  Future<void> _togglePreview() async {
     if (_showPreview) {
       setState(() => _showPreview = false);
       return;
     }
-    final res = _buildCroppedResult();
-    if (res == null) return;
+    final res = await _buildCroppedResult();
+    if (!mounted || res == null) return;
     setState(() {
       _previewResult = res;
       _showPreview = true;
     });
   }
 
-  void _confirmInsert() {
+  Future<void> _confirmInsert() async {
     if (_isConfirming) return;
     setState(() => _isConfirming = true);
-    final result = _previewResult ?? _buildCroppedResult();
+    final result = _previewResult ?? await _buildCroppedResult();
     if (!mounted) return;
     Navigator.of(context).pop(result);
   }

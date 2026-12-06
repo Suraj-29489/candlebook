@@ -160,10 +160,22 @@ export async function deleteTag(tag: JournalTag): Promise<void> {
   await localStore.deleteTagLocal(tag.id, isOfflineAccount(tag.userId));
 }
 
+function extFromBlobOrUrl(blobOrUrl: Blob | string): string {
+  if (blobOrUrl instanceof Blob) {
+    const t = blobOrUrl.type.toLowerCase();
+    if (t.includes('webp')) return 'webp';
+    if (t.includes('jpeg') || t.includes('jpg')) return 'jpg';
+    return 'png';
+  }
+  if (blobOrUrl.startsWith('data:image/webp')) return 'webp';
+  if (blobOrUrl.startsWith('data:image/jpeg')) return 'jpg';
+  return 'png';
+}
+
 export async function addImageToEntry(opts: {
   userId: string;
   entryId: string;
-  dataUrl: string;
+  blobOrDataUrl: Blob | string;
   width: number;
   height: number;
   filename: string | null;
@@ -172,12 +184,13 @@ export async function addImageToEntry(opts: {
   const id = uuidv4();
   const now = new Date().toISOString();
   const offline = isOfflineAccount(opts.userId);
+  const ext = extFromBlobOrUrl(opts.blobOrDataUrl);
 
   const record: JournalImageRecord = {
     id,
     userId: opts.userId,
     entryId: opts.entryId,
-    storagePath: `${opts.userId}/${opts.entryId}/${id}.png`,
+    storagePath: `${opts.userId}/${opts.entryId}/${id}.${ext}`,
     originalFilename: opts.filename,
     width: opts.width,
     height: opts.height,
@@ -187,19 +200,21 @@ export async function addImageToEntry(opts: {
     syncStatus: offline ? 'synced' : 'pendingUpsert',
   };
 
-  await localStore.saveImageBytes(id, opts.dataUrl);
+  await localStore.saveImageBlob(id, opts.blobOrDataUrl);
   return localStore.upsertImageRecord(record);
 }
 
 export async function updateImageBytes(
   image: JournalImageRecord,
-  dataUrl: string,
+  blobOrDataUrl: Blob | string,
   width: number,
   height: number
 ): Promise<JournalImageRecord> {
-  await localStore.saveImageBytes(image.id, dataUrl);
+  await localStore.saveImageBlob(image.id, blobOrDataUrl);
+  const ext = extFromBlobOrUrl(blobOrDataUrl);
   return localStore.upsertImageRecord({
     ...image,
+    storagePath: `${image.userId}/${image.entryId}/${image.id}.${ext}`,
     width,
     height,
     syncStatus: isOfflineAccount(image.userId) ? 'synced' : 'pendingUpsert',
@@ -303,11 +318,20 @@ export async function syncAllWithGoogleDrive(
         deletedImageIds.add(img.id);
         await localStore.deleteImageRecord(img.id, true);
       } else if (img.syncStatus === 'pendingUpsert') {
-        const dataUrl = await localStore.getImageDataUrl(img.id);
-        if (dataUrl) {
+        const blob = await localStore.getImageBlob(img.id);
+        if (blob) {
           const ownerDateKey = entryByIdPre.get(img.entryId)?.entryDateKey;
-          await drive.pushImageToDrive(token, img.id, dataUrl, ownerDateKey);
-          await localStore.upsertImageRecord({ ...img, syncStatus: 'synced' });
+          const fmt = await drive.pushImageToDrive(
+            token,
+            img.id,
+            blob,
+            ownerDateKey
+          );
+          await localStore.upsertImageRecord({
+            ...img,
+            storagePath: `${img.userId}/${img.entryId}/${img.id}.${fmt.extension}`,
+            syncStatus: 'synced',
+          });
           uploadedImages += 1;
         }
       }
@@ -429,26 +453,31 @@ export async function syncAllWithGoogleDrive(
           : undefined);
       const resolvedEntryId = localOwner?.id ?? ri.entryId;
 
+      let ext = ri.storagePath?.toLowerCase().endsWith('.png') ? 'png' : 'webp';
+      const existingBlob = await localStore.getImageBlob(ri.id);
+      if (!existingBlob) {
+        const driveId = drive.resolveDriveImageFileId(
+          remoteState.imageFilesByName,
+          ri.id
+        );
+        if (driveId) {
+          const downloaded = await drive.downloadDriveImageBlob(token, driveId);
+          if (downloaded) {
+            ext = extFromBlobOrUrl(downloaded);
+            await localStore.saveImageBlob(ri.id, downloaded);
+          }
+        }
+      } else {
+        ext = extFromBlobOrUrl(existingBlob);
+      }
+
       await localStore.upsertImageRecord({
         ...ri,
         userId,
         entryId: resolvedEntryId,
-        storagePath: `${userId}/${resolvedEntryId}/${ri.id}.png`,
+        storagePath: `${userId}/${resolvedEntryId}/${ri.id}.${ext}`,
         syncStatus: 'synced',
       });
-      const existingData = await localStore.getImageDataUrl(ri.id);
-      if (!existingData) {
-        const driveId = remoteState.imageFilesByName.get(`${ri.id}.png`);
-        if (driveId) {
-          const dataUrl = await drive.downloadDriveImageDataUrl(
-            token,
-            driveId
-          );
-          if (dataUrl) {
-            await localStore.saveImageBytes(ri.id, dataUrl);
-          }
-        }
-      }
     }
 
     // 5. Mark all synced tags & upload final manifest + preferences to Google Drive

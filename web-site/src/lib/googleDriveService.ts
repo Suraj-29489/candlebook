@@ -534,6 +534,38 @@ export interface ParsedDriveEntryRecord {
   images: JournalImageRecord[];
 }
 
+function detectImageFormatFromBlob(blob: Blob): {
+  mimeType: string;
+  extension: string;
+} {
+  const t = blob.type.toLowerCase();
+  if (t.includes('webp')) return { mimeType: 'image/webp', extension: 'webp' };
+  if (t.includes('jpeg') || t.includes('jpg')) {
+    return { mimeType: 'image/jpeg', extension: 'jpg' };
+  }
+  return { mimeType: 'image/png', extension: 'png' };
+}
+
+function extensionFromStoragePath(storagePath?: string | null): string {
+  if (!storagePath) return 'webp';
+  const lower = storagePath.toLowerCase();
+  if (lower.endsWith('.webp')) return 'webp';
+  if (lower.endsWith('.jpg') || lower.endsWith('.jpeg')) return 'jpg';
+  if (lower.endsWith('.png')) return 'png';
+  return 'webp';
+}
+
+export function resolveDriveImageFileId(
+  imageFilesByName: Map<string, string>,
+  imageId: string
+): string | undefined {
+  return (
+    imageFilesByName.get(`${imageId}.webp`) ??
+    imageFilesByName.get(`${imageId}.png`) ??
+    imageFilesByName.get(`${imageId}.jpg`)
+  );
+}
+
 function encodeCanonicalEntryPayload(
   entry: JournalEntry,
   resolvedTags: JournalTag[],
@@ -566,14 +598,17 @@ function encodeCanonicalEntryPayload(
         colorHex: t.color,
         color: t.color,
       })),
-      images: entryImages.map((img) => ({
-        id: img.id,
-        driveFileName: `${img.id}.png`,
-        originalFilename: img.originalFilename || 'chart_crop.png',
-        width: img.width ?? 0,
-        height: img.height ?? 0,
-        displayWidth: img.displayWidth ?? 420,
-      })),
+      images: entryImages.map((img) => {
+        const ext = extensionFromStoragePath(img.storagePath);
+        return {
+          id: img.id,
+          driveFileName: `${img.id}.${ext}`,
+          originalFilename: img.originalFilename || `chart_crop.${ext}`,
+          width: img.width ?? 0,
+          height: img.height ?? 0,
+          displayWidth: img.displayWidth ?? 420,
+        };
+      }),
     },
     null,
     2
@@ -874,15 +909,24 @@ export async function fetchAllFromGoogleDrive(
   };
 }
 
-export async function downloadDriveImageDataUrl(
+export async function downloadDriveImageBlob(
   token: DriveAuthToken,
   fileId: string
-): Promise<string | null> {
+): Promise<Blob | null> {
   const res = await driveFetch(
     token.accessToken,
     `${DRIVE_API}/files/${fileId}?alt=media`
   );
   const blob = await res.blob();
+  return blob.size > 0 ? blob : null;
+}
+
+export async function downloadDriveImageDataUrl(
+  token: DriveAuthToken,
+  fileId: string
+): Promise<string | null> {
+  const blob = await downloadDriveImageBlob(token, fileId);
+  if (!blob) return null;
   const dataUrl = await blobToDataUrl(blob);
   return dataUrl || null;
 }
@@ -974,9 +1018,9 @@ export async function deleteDriveEntryFile(
 export async function pushImageToDrive(
   token: DriveAuthToken,
   imageId: string,
-  dataUrl: string,
+  blobOrDataUrl: Blob | string,
   dateKey?: string
-): Promise<void> {
+): Promise<{ extension: string; mimeType: string }> {
   const parentBaseId = dateKey
     ? await ensureDateFolderId(token.accessToken, dateKey)
     : await ensureFolder(token.accessToken, ROOT_FOLDER_NAME);
@@ -985,13 +1029,18 @@ export async function pushImageToDrive(
     IMAGES_FOLDER_NAME,
     parentBaseId
   );
-  const blob = await (await fetch(dataUrl)).blob();
+  const blob =
+    typeof blobOrDataUrl === 'string'
+      ? await (await fetch(blobOrDataUrl)).blob()
+      : blobOrDataUrl;
+  const fmt = detectImageFormatFromBlob(blob);
   await upsertMultipartFile(token.accessToken, {
-    name: `${imageId}.png`,
+    name: `${imageId}.${fmt.extension}`,
     parentId: imagesFolderId,
-    mimeType: 'image/png',
+    mimeType: fmt.mimeType,
     body: blob,
   });
+  return fmt;
 }
 
 export async function pushManifestToDrive(
@@ -1079,16 +1128,20 @@ export async function backupAllToGoogleDrive(
         dateId
       );
       for (const img of entryImages) {
-        const dataUrl = await localStore.getImageDataUrl(img.id);
-        if (!dataUrl) continue;
-        const blob = await (await fetch(dataUrl)).blob();
+        const blob = await localStore.getImageBlob(img.id);
+        if (!blob) continue;
+        const fmt = detectImageFormatFromBlob(blob);
         await upsertMultipartFile(token.accessToken, {
-          name: `${img.id}.png`,
+          name: `${img.id}.${fmt.extension}`,
           parentId: dateImagesId,
-          mimeType: 'image/png',
+          mimeType: fmt.mimeType,
           body: blob,
         });
-        await localStore.upsertImageRecord({ ...img, syncStatus: 'synced' });
+        await localStore.upsertImageRecord({
+          ...img,
+          storagePath: `${userId}/${entry.id}/${img.id}.${fmt.extension}`,
+          syncStatus: 'synced',
+        });
         imagesBackedUp += 1;
       }
     }
@@ -1212,13 +1265,17 @@ export async function restoreFromGoogleDrive(
       (remoteOwner ? localEntryByDate.get(remoteOwner.entryDateKey) : undefined);
     const targetEntryId = localOwner?.id ?? imgMeta.entryId;
 
-    const existingBytes = await localStore.getImageDataUrl(imgMeta.id);
-    if (!existingBytes) {
-      const driveId = imageFilesByName.get(`${imgMeta.id}.png`);
+    let ext = extensionFromStoragePath(imgMeta.storagePath);
+    const existingBlob = await localStore.getImageBlob(imgMeta.id);
+    if (existingBlob) {
+      ext = detectImageFormatFromBlob(existingBlob).extension;
+    } else {
+      const driveId = resolveDriveImageFileId(imageFilesByName, imgMeta.id);
       if (driveId) {
-        const dataUrl = await downloadDriveImageDataUrl(token, driveId);
-        if (dataUrl) {
-          await localStore.saveImageBytes(imgMeta.id, dataUrl);
+        const downloadedBlob = await downloadDriveImageBlob(token, driveId);
+        if (downloadedBlob) {
+          ext = detectImageFormatFromBlob(downloadedBlob).extension;
+          await localStore.saveImageBlob(imgMeta.id, downloadedBlob);
         }
       }
     }
@@ -1226,7 +1283,7 @@ export async function restoreFromGoogleDrive(
       ...imgMeta,
       userId,
       entryId: targetEntryId,
-      storagePath: `${userId}/${targetEntryId}/${imgMeta.id}.png`,
+      storagePath: `${userId}/${targetEntryId}/${imgMeta.id}.${ext}`,
       syncStatus: 'synced',
     });
     restoredImages += 1;

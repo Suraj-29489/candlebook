@@ -7,8 +7,10 @@ import {
   Crop,
   ImagePlus,
   Lock,
+  Maximize2,
   Trash2,
   Unlock,
+  X,
 } from 'lucide-react';
 import { useCandlebook } from '@/lib/CandlebookContext';
 import { CanvasImageItem } from '@/types/journal';
@@ -122,6 +124,7 @@ function CanvasDraggableCard({
   onDelete: () => void;
 }) {
   const [dragging, setDragging] = useState(false);
+  const [zoomOpen, setZoomOpen] = useState(false);
 
   const clampedW = Math.min(item.width, maxWidth);
   const clampedH = item.lockAspectRatio
@@ -290,6 +293,14 @@ function CanvasDraggableCard({
             <span className="h-3.5 w-px bg-[#E1CCB0]" />
             <button
               type="button"
+              onClick={() => setZoomOpen(true)}
+              title="Inspect full-res chart"
+              className="rounded p-1 hover:bg-[#F0E1CC]"
+            >
+              <Maximize2 className="h-3.5 w-3.5" />
+            </button>
+            <button
+              type="button"
               onClick={onCrop}
               title="Crop"
               className="rounded p-1 hover:bg-[#F0E1CC]"
@@ -346,6 +357,30 @@ function CanvasDraggableCard({
             />
           ))}
         </>
+      )}
+
+      {zoomOpen && src && (
+        <div
+          onPointerDown={(e) => e.stopPropagation()}
+          onClick={() => setZoomOpen(false)}
+          className="fixed inset-0 z-50 flex items-center justify-center bg-[#432815]/85 p-6 backdrop-blur-[2px]"
+        >
+          <button
+            type="button"
+            onClick={() => setZoomOpen(false)}
+            aria-label="Close chart preview"
+            className="absolute top-5 right-5 rounded-full bg-[#FFF9F0] p-2 text-[#432815] shadow-md hover:bg-[#F0E1CC]"
+          >
+            <X className="h-5 w-5" />
+          </button>
+          {/* eslint-disable-next-line @next/next/no-img-element */}
+          <img
+            src={src}
+            alt="Full resolution chart"
+            onClick={(e) => e.stopPropagation()}
+            className="max-h-[90vh] max-w-[92vw] rounded-xl border border-[#D6BE9F] bg-[#FFF9F0] object-contain shadow-2xl"
+          />
+        </div>
       )}
     </div>
   );

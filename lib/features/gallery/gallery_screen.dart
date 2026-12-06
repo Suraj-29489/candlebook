@@ -241,6 +241,7 @@ class _GalleryImageTileState extends ConsumerState<_GalleryImageTile> {
             else if (_bytes != null)
               Image.memory(
                 _bytes!,
+                cacheWidth: 600,
                 fit: BoxFit.cover,
               )
             else
