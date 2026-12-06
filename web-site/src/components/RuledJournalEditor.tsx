@@ -3,7 +3,6 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import Link from 'next/link';
 import { useRouter } from 'next/navigation';
-import { v4 as uuidv4 } from 'uuid';
 import {
   AlertTriangle,
   ArrowLeft,
@@ -426,8 +425,9 @@ export function RuledJournalEditor({ dateKey }: { dateKey: string }) {
     const maxZ = canvasImages.reduce((acc, i) => Math.max(acc, i.zIndex), 0);
 
     const newCanvasItem: CanvasImageItem = {
-      id: uuidv4(),
+      id: added.id,
       imageId: added.id,
+      storagePath: added.storagePath,
       x: showMarginLine ? 64 : 24,
       y: maxY,
       width: defaultW,
@@ -997,6 +997,10 @@ export function RuledJournalEditor({ dateKey }: { dateKey: string }) {
             style={
               {
                 paddingLeft: `${marginLeftOffset + 8}px`,
+                minHeight: `${Math.max(
+                  560,
+                  ...canvasImages.map((i) => Math.round(i.y + i.height + 72))
+                )}px`,
                 '--cb-ruled-color': paperTheme.ruled,
                 '--cb-editor-font-size': `${preferences.writingFontSize}px`,
                 '--cb-editor-font-family':
@@ -1005,7 +1009,7 @@ export function RuledJournalEditor({ dateKey }: { dateKey: string }) {
                     : '"PlusJakartaSans", system-ui, sans-serif',
               } as React.CSSProperties
             }
-            className="cb-ruled-paper-surface relative min-h-[560px]"
+            className="cb-ruled-paper-surface relative"
           >
             <div ref={quillHostRef} className="cb-quill-host relative z-0" />
 

@@ -1051,7 +1051,9 @@ class _JournalEditorScreenState extends ConsumerState<JournalEditorScreen> {
             ? SyncIndicatorState.saving
             : (user.isLocalOnly
                 ? SyncIndicatorState.offlineDraft
-                : SyncIndicatorState.synced));
+                : (_currentEntry?.syncStatus == EntrySyncStatus.pendingUpsert
+                    ? SyncIndicatorState.offlineDraft
+                    : SyncIndicatorState.synced)));
 
     final width = MediaQuery.sizeOf(context).width;
     final isCompact = width < 720;
@@ -1144,7 +1146,10 @@ class _JournalEditorScreenState extends ConsumerState<JournalEditorScreen> {
                                   : (_lastSavedAt != null
                                       ? (user.isLocalOnly
                                           ? 'Saved locally'
-                                          : 'Synced')
+                                          : (_currentEntry?.syncStatus ==
+                                                  EntrySyncStatus.pendingUpsert
+                                              ? 'Pending sync'
+                                              : 'Synced'))
                                       : 'Blank')),
                           onTap: _currentEntry?.hasConflict == true
                               ? _openConflictDialog
@@ -1300,7 +1305,10 @@ class _JournalEditorScreenState extends ConsumerState<JournalEditorScreen> {
                               : (_lastSavedAt != null
                                   ? (user.isLocalOnly
                                       ? 'Saved locally'
-                                      : 'Saved')
+                                      : (_currentEntry?.syncStatus ==
+                                              EntrySyncStatus.pendingUpsert
+                                          ? 'Pending sync'
+                                          : 'Saved'))
                                   : 'Blank page')),
                       onTap: _currentEntry?.hasConflict == true
                           ? _openConflictDialog

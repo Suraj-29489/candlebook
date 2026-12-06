@@ -3,7 +3,11 @@ import { APP_CONSTANTS } from '@/lib/constants';
 import { toDateKey } from '@/lib/dateUtils';
 import * as drive from '@/lib/googleDriveService';
 import * as localStore from '@/lib/localStore';
-import { mergeNotebookDocuments } from '@/lib/notebookCodec';
+import {
+  decodeNotebookDocument,
+  encodeNotebookDocument,
+  mergeNotebookDocuments,
+} from '@/lib/notebookCodec';
 import {
   AppPreferencesState,
   ConflictChoice,
@@ -311,6 +315,15 @@ export async function syncAllWithGoogleDrive(
     const entryByIdPre = new Map(preEntries.map((e) => [e.id, e]));
 
     // 3. Upload pending images to Drive date-wise folder & prune deleted images
+    const entryDateByCanvasImageId = new Map<string, string>();
+    for (const e of preEntries) {
+      if (e.deletedAt) continue;
+      const decoded = decodeNotebookDocument(e.contentJson);
+      for (const ci of decoded.canvasImages) {
+        entryDateByCanvasImageId.set(ci.imageId, e.entryDateKey);
+      }
+    }
+
     const localImages =
       await localStore.getAllImagesIncludingDeleted(userId);
     for (const img of localImages) {
@@ -320,7 +333,10 @@ export async function syncAllWithGoogleDrive(
       } else if (img.syncStatus === 'pendingUpsert') {
         const blob = await localStore.getImageBlob(img.id);
         if (blob) {
-          const ownerDateKey = entryByIdPre.get(img.entryId)?.entryDateKey;
+          const ownerDateKey =
+            entryByIdPre.get(img.entryId)?.entryDateKey ??
+            entryDateByCanvasImageId.get(img.id) ??
+            img.createdAt.slice(0, 10);
           const fmt = await drive.pushImageToDrive(
             token,
             img.id,
@@ -383,9 +399,19 @@ export async function syncAllWithGoogleDrive(
           const resolvedTags = localEntry.tagIds
             .map((id) => tagsByIdNow.get(id))
             .filter((t): t is JournalTag => Boolean(t));
-          const imagesForEntry = await localStore.getImagesForEntry(
-            localEntry.id
-          );
+          const byEntry = await localStore.getImagesForEntry(localEntry.id);
+          const seenImgIds = new Set(byEntry.map((im) => im.id));
+          const imagesForEntry = [...byEntry];
+          const decodedLocal = decodeNotebookDocument(localEntry.contentJson);
+          for (const ci of decodedLocal.canvasImages) {
+            if (!seenImgIds.has(ci.imageId)) {
+              const found = await localStore.getImageById(ci.imageId);
+              if (found && !found.deletedAt) {
+                imagesForEntry.push(found);
+                seenImgIds.add(found.id);
+              }
+            }
+          }
           await drive.pushEntryToDrive(
             token,
             localEntry,
@@ -415,19 +441,53 @@ export async function syncAllWithGoogleDrive(
       if (!localMatch) {
         await localStore.upsertEntry(remoteEntry);
         pulledEntries += 1;
-      } else if (
-        localMatch.syncStatus === 'synced' &&
-        remoteEntry.updatedAt > localMatch.updatedAt
-      ) {
-        await localStore.upsertEntry({
-          ...remoteEntry,
-          id: localMatch.id,
-        });
-        pulledEntries += 1;
+      } else if (localMatch.syncStatus === 'synced') {
+        const localDecoded = decodeNotebookDocument(localMatch.contentJson);
+        const remoteDecoded = decodeNotebookDocument(remoteEntry.contentJson);
+        const localImgSet = new Set(
+          localDecoded.canvasImages.map((c) => c.imageId)
+        );
+        const remoteHasExtraImages = remoteDecoded.canvasImages.some(
+          (c) => !localImgSet.has(c.imageId) && !deletedImageIds.has(c.imageId)
+        );
+
+        if (remoteEntry.updatedAt > localMatch.updatedAt) {
+          // Preserve any local non-deleted images that remote didn't know about
+          const remoteImgSet = new Set(
+            remoteDecoded.canvasImages.map((c) => c.imageId)
+          );
+          const mergedCanvas = [
+            ...remoteDecoded.canvasImages,
+            ...localDecoded.canvasImages.filter(
+              (c) => !remoteImgSet.has(c.imageId) && !deletedImageIds.has(c.imageId)
+            ),
+          ];
+          await localStore.upsertEntry({
+            ...remoteEntry,
+            id: localMatch.id,
+            contentJson:
+              mergedCanvas.length !== remoteDecoded.canvasImages.length
+                ? encodeNotebookDocument(remoteDecoded.ops, mergedCanvas)
+                : remoteEntry.contentJson,
+          });
+          pulledEntries += 1;
+        } else if (remoteHasExtraImages) {
+          const mergedCanvas = [
+            ...localDecoded.canvasImages,
+            ...remoteDecoded.canvasImages.filter(
+              (c) => !localImgSet.has(c.imageId) && !deletedImageIds.has(c.imageId)
+            ),
+          ];
+          await localStore.upsertEntry({
+            ...localMatch,
+            contentJson: encodeNotebookDocument(localDecoded.ops, mergedCanvas),
+          });
+          pulledEntries += 1;
+        }
       }
     }
 
-    // Download missing remote images (from BOTH manifest & per-entry metadata)
+    // Download missing remote images (from manifest, entry metadata, AND date folders)
     const afterPullEntries = await localStore.getAllEntries(userId);
     const localAfterById = new Map(afterPullEntries.map((e) => [e.id, e]));
     const localAfterByDate = new Map(
@@ -442,6 +502,27 @@ export async function syncAllWithGoogleDrive(
     for (const ri of remoteState.entryImages) {
       remoteImagesMap.set(ri.id, ri);
     }
+    for (const [dateKey, refs] of remoteState.dateImageFilesByDateKey.entries()) {
+      const ownerEntry = localAfterByDate.get(dateKey);
+      for (const ref of refs) {
+        if (deletedImageIds.has(ref.imageId) || remoteImagesMap.has(ref.imageId)) {
+          continue;
+        }
+        remoteImagesMap.set(ref.imageId, {
+          id: ref.imageId,
+          userId,
+          entryId: ownerEntry?.id ?? `${userId}:${dateKey}`,
+          storagePath: `${userId}/${ownerEntry?.id ?? dateKey}/${ref.name}`,
+          originalFilename: ref.name,
+          width: null,
+          height: null,
+          displayWidth: 340,
+          createdAt: ownerEntry?.createdAt ?? `${dateKey}T00:00:00.000Z`,
+          deletedAt: null,
+          syncStatus: 'synced',
+        });
+      }
+    }
 
     for (const ri of remoteImagesMap.values()) {
       if (ri.deletedAt || deletedImageIds.has(ri.id)) continue;
@@ -450,7 +531,8 @@ export async function syncAllWithGoogleDrive(
         localAfterById.get(ri.entryId) ??
         (remoteOwner
           ? localAfterByDate.get(remoteOwner.entryDateKey)
-          : undefined);
+          : undefined) ??
+        localAfterByDate.get(ri.createdAt.slice(0, 10));
       const resolvedEntryId = localOwner?.id ?? ri.entryId;
 
       let ext = ri.storagePath?.toLowerCase().endsWith('.png') ? 'png' : 'webp';
@@ -478,6 +560,44 @@ export async function syncAllWithGoogleDrive(
         storagePath: `${userId}/${resolvedEntryId}/${ri.id}.${ext}`,
         syncStatus: 'synced',
       });
+
+      // Heal missing canvasImages attachment if the image exists for that date
+      if (localOwner) {
+        const decodedOwner = decodeNotebookDocument(localOwner.contentJson);
+        if (!decodedOwner.canvasImages.some((c) => c.imageId === ri.id)) {
+          const ratio =
+            ri.width && ri.height && ri.height > 0
+              ? ri.width / ri.height
+              : 1.5;
+          const nextW = ri.displayWidth ?? 320;
+          const nextH = Math.round(nextW / Math.max(0.2, ratio));
+          const maxY = decodedOwner.canvasImages.reduce(
+            (acc, c) => Math.max(acc, c.y + c.height + 16),
+            24
+          );
+          const maxZ = decodedOwner.canvasImages.reduce(
+            (acc, c) => Math.max(acc, c.zIndex),
+            0
+          );
+          const repaired = encodeNotebookDocument(decodedOwner.ops, [
+            ...decodedOwner.canvasImages,
+            {
+              id: ri.id,
+              imageId: ri.id,
+              storagePath: `${userId}/${resolvedEntryId}/${ri.id}.${ext}`,
+              x: localOwner.showMarginLine ? 64 : 24,
+              y: maxY,
+              width: nextW,
+              height: nextH,
+              lockAspectRatio: true,
+              aspectRatio: ratio,
+              zIndex: maxZ + 1,
+            },
+          ]);
+          localOwner.contentJson = repaired;
+          await localStore.upsertEntry(localOwner);
+        }
+      }
     }
 
     // 5. Mark all synced tags & upload final manifest + preferences to Google Drive

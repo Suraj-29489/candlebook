@@ -1,5 +1,8 @@
 import * as localStore from '@/lib/localStore';
-import { decodeNotebookDocument } from '@/lib/notebookCodec';
+import {
+  decodeNotebookDocument,
+  encodeNotebookDocument,
+} from '@/lib/notebookCodec';
 import {
   AppPreferencesState,
   JournalEntry,
@@ -559,11 +562,17 @@ export function resolveDriveImageFileId(
   imageFilesByName: Map<string, string>,
   imageId: string
 ): string | undefined {
-  return (
+  const exact =
     imageFilesByName.get(`${imageId}.webp`) ??
     imageFilesByName.get(`${imageId}.png`) ??
-    imageFilesByName.get(`${imageId}.jpg`)
-  );
+    imageFilesByName.get(`${imageId}.jpg`) ??
+    imageFilesByName.get(`${imageId}.jpeg`);
+  if (exact) return exact;
+  const prefix = `${imageId}.`;
+  for (const [name, id] of imageFilesByName.entries()) {
+    if (name.startsWith(prefix)) return id;
+  }
+  return undefined;
 }
 
 function encodeCanonicalEntryPayload(
@@ -743,6 +752,12 @@ function parseRemoteEntryPayload(
   };
 }
 
+export interface RemoteDateImageRef {
+  fileId: string;
+  name: string;
+  imageId: string;
+}
+
 export async function fetchAllFromGoogleDrive(
   token: DriveAuthToken,
   targetUserId: string
@@ -752,6 +767,7 @@ export async function fetchAllFromGoogleDrive(
   entryImages: JournalImageRecord[];
   manifest: DriveManifestPayload | null;
   imageFilesByName: Map<string, string>;
+  dateImageFilesByDateKey: Map<string, RemoteDateImageRef[]>;
   entryFileIdsByDateKey: Map<string, string>;
 }> {
   const rootFolder = await findItemByName(
@@ -767,6 +783,7 @@ export async function fetchAllFromGoogleDrive(
       entryImages: [],
       manifest: null,
       imageFilesByName: new Map(),
+      dateImageFilesByDateKey: new Map(),
       entryFileIdsByDateKey: new Map(),
     };
   }
@@ -786,6 +803,18 @@ export async function fetchAllFromGoogleDrive(
   }
 
   const imageFilesByName = new Map<string, string>();
+  const dateImageFilesByDateKey = new Map<string, RemoteDateImageRef[]>();
+  const addDateImage = (dateKey: string, f: DriveFileItem) => {
+    const m = f.name.match(/^(.+)\.(webp|png|jpe?g)$/i);
+    if (!m) return;
+    const imageId = m[1];
+    const list = dateImageFilesByDateKey.get(dateKey) ?? [];
+    if (!list.some((x) => x.imageId === imageId)) {
+      list.push({ fileId: f.id, name: f.name, imageId });
+      dateImageFilesByDateKey.set(dateKey, list);
+    }
+  };
+
   const legacyImagesFolder = await findItemByName(
     token.accessToken,
     IMAGES_FOLDER_NAME,
@@ -851,7 +880,11 @@ export async function fetchAllFromGoogleDrive(
                 const imgs = await listFolderChildren(token.accessToken, dc.id);
                 for (const f of imgs) {
                   imageFilesByName.set(f.name, f.id);
+                  addDateImage(item.name, f);
                 }
+              } else if (/\.(webp|png|jpe?g)$/i.test(dc.name)) {
+                imageFilesByName.set(dc.name, dc.id);
+                addDateImage(item.name, dc);
               } else if (dc.name.endsWith('.candlebook.v1.json')) {
                 const entryRes = await driveFetch(
                   token.accessToken,
@@ -905,8 +938,31 @@ export async function fetchAllFromGoogleDrive(
     entryImages,
     manifest,
     imageFilesByName,
+    dateImageFilesByDateKey,
     entryFileIdsByDateKey,
   };
+}
+
+export async function findAndDownloadImageBlobById(
+  token: DriveAuthToken,
+  imageId: string
+): Promise<Blob | null> {
+  const escaped = escapeQueryValue(`${imageId}.`);
+  const q = encodeURIComponent(
+    `name contains '${escaped}' and trashed = false`
+  );
+  const res = await driveFetch(
+    token.accessToken,
+    `${DRIVE_API}/files?q=${q}&fields=files(id,name,mimeType)&spaces=drive&pageSize=5`
+  );
+  const data = (await res.json()) as { files?: DriveFileItem[] };
+  const match = data.files?.find(
+    (f) =>
+      f.name.startsWith(`${imageId}.`) &&
+      /\.(webp|png|jpe?g)$/i.test(f.name)
+  );
+  if (!match) return null;
+  return downloadDriveImageBlob(token, match.id);
 }
 
 export async function downloadDriveImageBlob(
@@ -1195,6 +1251,7 @@ export async function restoreFromGoogleDrive(
     entryImages,
     manifest,
     imageFilesByName,
+    dateImageFilesByDateKey,
   } = await fetchAllFromGoogleDrive(token, userId);
 
   if (!manifest && remoteEntries.length === 0) {
@@ -1216,9 +1273,30 @@ export async function restoreFromGoogleDrive(
     restoredTags += 1;
   }
 
+  const deletedImageIds = new Set(manifest?.deletedImageIds ?? []);
   const allImagesMap = new Map<string, JournalImageRecord>();
   for (const im of manifest?.images ?? []) allImagesMap.set(im.id, im);
   for (const im of entryImages) allImagesMap.set(im.id, im);
+  for (const [dateKey, refs] of dateImageFilesByDateKey.entries()) {
+    for (const ref of refs) {
+      if (deletedImageIds.has(ref.imageId) || allImagesMap.has(ref.imageId)) {
+        continue;
+      }
+      allImagesMap.set(ref.imageId, {
+        id: ref.imageId,
+        userId,
+        entryId: `${userId}:${dateKey}`,
+        storagePath: `${userId}/${dateKey}/${ref.name}`,
+        originalFilename: ref.name,
+        width: null,
+        height: null,
+        displayWidth: 340,
+        createdAt: `${dateKey}T00:00:00.000Z`,
+        deletedAt: null,
+        syncStatus: 'synced',
+      });
+    }
+  }
 
   for (const remoteEntry of remoteEntries) {
     const existing = await localStore.getEntryByDateKey(
@@ -1259,10 +1337,12 @@ export async function restoreFromGoogleDrive(
   const remoteEntryById = new Map(remoteEntries.map((e) => [e.id, e]));
 
   for (const imgMeta of allImagesMap.values()) {
+    if (imgMeta.deletedAt || deletedImageIds.has(imgMeta.id)) continue;
     const remoteOwner = remoteEntryById.get(imgMeta.entryId);
     const localOwner =
       localEntryById.get(imgMeta.entryId) ??
-      (remoteOwner ? localEntryByDate.get(remoteOwner.entryDateKey) : undefined);
+      (remoteOwner ? localEntryByDate.get(remoteOwner.entryDateKey) : undefined) ??
+      localEntryByDate.get(imgMeta.createdAt.slice(0, 10));
     const targetEntryId = localOwner?.id ?? imgMeta.entryId;
 
     let ext = extensionFromStoragePath(imgMeta.storagePath);
@@ -1286,6 +1366,41 @@ export async function restoreFromGoogleDrive(
       storagePath: `${userId}/${targetEntryId}/${imgMeta.id}.${ext}`,
       syncStatus: 'synced',
     });
+    if (localOwner) {
+      const decodedOwner = decodeNotebookDocument(localOwner.contentJson);
+      if (!decodedOwner.canvasImages.some((c) => c.imageId === imgMeta.id)) {
+        const ratio =
+          imgMeta.width && imgMeta.height && imgMeta.height > 0
+            ? imgMeta.width / imgMeta.height
+            : 1.5;
+        const w = imgMeta.displayWidth ?? 320;
+        const h = Math.round(w / Math.max(0.2, ratio));
+        const maxY = decodedOwner.canvasImages.reduce(
+          (acc, c) => Math.max(acc, c.y + c.height + 16),
+          24
+        );
+        const maxZ = decodedOwner.canvasImages.reduce(
+          (acc, c) => Math.max(acc, c.zIndex),
+          0
+        );
+        localOwner.contentJson = encodeNotebookDocument(decodedOwner.ops, [
+          ...decodedOwner.canvasImages,
+          {
+            id: imgMeta.id,
+            imageId: imgMeta.id,
+            storagePath: `${userId}/${targetEntryId}/${imgMeta.id}.${ext}`,
+            x: localOwner.showMarginLine ? 64 : 24,
+            y: maxY,
+            width: w,
+            height: h,
+            lockAspectRatio: true,
+            aspectRatio: ratio,
+            zIndex: maxZ + 1,
+          },
+        ]);
+        await localStore.upsertEntry(localOwner);
+      }
+    }
     restoredImages += 1;
   }
 

@@ -31,12 +31,36 @@ class GalleryScreen extends ConsumerWidget {
       }
     }
 
-    // Group images by their associated entry date key (newest first).
+    // Group images by their associated entry date key (newest first), falling back
+    // to image createdAt date so synced images are never hidden.
     final grouped = <String, List<JournalImageRecord>>{};
+    final seenIds = <String>{};
     for (final img in images) {
+      seenIds.add(img.id);
       final entry = entryById[img.entryId] ?? entryByImageId[img.id];
-      if (entry == null) continue;
-      grouped.putIfAbsent(entry.entryDateKey, () => []).add(img);
+      final dateKey = entry?.entryDateKey ??
+          JournalDateUtils.toDateKey(img.createdAt.toLocal());
+      grouped.putIfAbsent(dateKey, () => []).add(img);
+    }
+    for (final e in entries) {
+      final decoded = NotebookDocumentCodec.decode(e.contentJson);
+      for (final ci in decoded.canvasImages) {
+        if (!seenIds.add(ci.imageId)) continue;
+        grouped.putIfAbsent(e.entryDateKey, () => []).add(
+              JournalImageRecord(
+                id: ci.imageId,
+                userId: e.userId,
+                entryId: e.id,
+                storagePath: ci.storagePath,
+                originalFilename: 'Chart Screenshot',
+                width: ci.width.round(),
+                height: ci.height.round(),
+                displayWidth: ci.width,
+                uploadStatus: ImageUploadStatus.uploaded,
+                createdAt: e.updatedAt,
+              ),
+            );
+      }
     }
     final dateKeys = grouped.keys.toList()..sort((a, b) => b.compareTo(a));
 
@@ -114,7 +138,8 @@ class GalleryScreen extends ConsumerWidget {
                             final date = JournalDateUtils.fromDateKey(dateKey);
                             final entry = entryById[dayImages.first.entryId] ??
                                 entryByImageId[dayImages.first.id];
-                            if (entry == null) return const SizedBox.shrink();
+                            final subtitle = entry?.displayTitle ??
+                                'Saved Journal Screenshot';
 
                             return Padding(
                               padding: const EdgeInsets.only(bottom: 22),
@@ -139,11 +164,14 @@ class GalleryScreen extends ConsumerWidget {
                                             ),
                                           ),
                                           const SizedBox(width: 8),
-                                          Text(
-                                            '• ${entry.displayTitle}',
-                                            style: AppTheme.sansStyle(
-                                              fontSize: 13,
-                                              color: AppColors.mutedInk,
+                                          Expanded(
+                                            child: Text(
+                                              '• $subtitle',
+                                              overflow: TextOverflow.ellipsis,
+                                              style: AppTheme.sansStyle(
+                                                fontSize: 13,
+                                                color: AppColors.mutedInk,
+                                              ),
                                             ),
                                           ),
                                         ],

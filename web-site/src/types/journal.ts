@@ -59,12 +59,15 @@ export interface JournalImageRecord {
 export interface CanvasImageItem {
   id: string;
   imageId: string;
+  storagePath?: string;
   x: number;
   y: number;
   width: number;
   height: number;
   lockAspectRatio: boolean;
+  lockAspect?: boolean;
   aspectRatio: number;
+  naturalAspectRatio?: number;
   zIndex: number;
 }
 

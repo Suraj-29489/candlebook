@@ -40,24 +40,41 @@ export function normalizeDeltaOps(raw: unknown): QuillDeltaOp[] {
 export function normalizeCanvasImageItem(raw: unknown): CanvasImageItem | null {
   if (!raw || typeof raw !== 'object') return null;
   const r = raw as Record<string, unknown>;
-  const id = typeof r.id === 'string' ? r.id : '';
-  const imageId = typeof r.imageId === 'string' ? r.imageId : '';
-  if (!id || !imageId) return null;
+  const imageId =
+    typeof r.imageId === 'string' && r.imageId.trim()
+      ? r.imageId.trim()
+      : typeof r.id === 'string' && r.id.trim()
+        ? r.id.trim()
+        : '';
+  if (!imageId) return null;
+  const id =
+    typeof r.id === 'string' && r.id.trim() ? r.id.trim() : imageId;
   const width = typeof r.width === 'number' && Number.isFinite(r.width) ? r.width : 240;
   const height = typeof r.height === 'number' && Number.isFinite(r.height) ? r.height : 160;
-  const aspectRatio =
+  const rawAspect =
     typeof r.aspectRatio === 'number' && r.aspectRatio > 0
       ? r.aspectRatio
-      : width / Math.max(1, height);
+      : typeof r.naturalAspectRatio === 'number' && r.naturalAspectRatio > 0
+        ? r.naturalAspectRatio
+        : width / Math.max(1, height);
+  const lock =
+    typeof r.lockAspectRatio === 'boolean'
+      ? r.lockAspectRatio
+      : typeof r.lockAspect === 'boolean'
+        ? r.lockAspect
+        : true;
   return {
     id,
     imageId,
+    ...(typeof r.storagePath === 'string' && r.storagePath
+      ? { storagePath: r.storagePath }
+      : {}),
     x: typeof r.x === 'number' && Number.isFinite(r.x) ? r.x : 16,
     y: typeof r.y === 'number' && Number.isFinite(r.y) ? r.y : 16,
     width: Math.max(80, width),
     height: Math.max(60, height),
-    lockAspectRatio: r.lockAspectRatio !== false,
-    aspectRatio,
+    lockAspectRatio: lock,
+    aspectRatio: rawAspect,
     zIndex: typeof r.zIndex === 'number' ? r.zIndex : 1,
   };
 }
@@ -107,10 +124,24 @@ export function encodeNotebookDocument(
   canvasImages: CanvasImageItem[]
 ): string {
   const normalizedOps = normalizeDeltaOps(ops);
+  const normalizedImages = canvasImages.map((img) => ({
+    id: img.id || img.imageId,
+    imageId: img.imageId,
+    ...(img.storagePath ? { storagePath: img.storagePath } : {}),
+    x: img.x,
+    y: img.y,
+    width: img.width,
+    height: img.height,
+    lockAspectRatio: img.lockAspectRatio,
+    lockAspect: img.lockAspectRatio,
+    aspectRatio: img.aspectRatio,
+    naturalAspectRatio: img.aspectRatio,
+    zIndex: img.zIndex,
+  }));
   return JSON.stringify({
     version: 2,
     delta: normalizedOps,
-    canvasImages,
+    canvasImages: normalizedImages,
   });
 }
 

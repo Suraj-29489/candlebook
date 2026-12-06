@@ -15,14 +15,6 @@ export default function GalleryPage() {
   const { entries, images, imageDataUrls, loadImageUrl, isReady } =
     useCandlebook();
 
-  useEffect(() => {
-    for (const img of images) {
-      if (!imageDataUrls[img.id]) {
-        void loadImageUrl(img.id);
-      }
-    }
-  }, [images, imageDataUrls, loadImageUrl]);
-
   const groupedByDate = useMemo(() => {
     const entryById = new Map(entries.map((e) => [e.id, e]));
     const entryByImageId = new Map<string, JournalEntry>();
@@ -42,7 +34,9 @@ export default function GalleryPage() {
       }
     >();
 
+    const seenIds = new Set<string>();
     for (const img of images) {
+      seenIds.add(img.id);
       const entry =
         entryById.get(img.entryId) ?? entryByImageId.get(img.id);
       const dateKey = entry?.entryDateKey || img.createdAt.slice(0, 10);
@@ -58,10 +52,53 @@ export default function GalleryPage() {
       }
     }
 
+    // Fallback: surface canvasImages referenced on synced entries even if the
+    // image metadata row hasn't finished hydrating locally.
+    for (const e of entries) {
+      const decoded = decodeNotebookDocument(e.contentJson);
+      for (const ci of decoded.canvasImages) {
+        if (seenIds.has(ci.imageId)) continue;
+        seenIds.add(ci.imageId);
+        const fallbackImg: JournalImageRecord = {
+          id: ci.imageId,
+          userId: e.userId,
+          entryId: e.id,
+          storagePath: ci.storagePath || `${e.userId}/${e.id}/${ci.imageId}.webp`,
+          originalFilename: 'Chart Screenshot',
+          width: Math.round(ci.width),
+          height: Math.round(ci.height),
+          displayWidth: ci.width,
+          createdAt: e.updatedAt,
+          deletedAt: null,
+          syncStatus: 'synced',
+        };
+        const existing = groups.get(e.entryDateKey);
+        if (existing) {
+          existing.items.push(fallbackImg);
+        } else {
+          groups.set(e.entryDateKey, {
+            dateKey: e.entryDateKey,
+            title: e.title.trim() || APP_CONSTANTS.journalPageTitle,
+            items: [fallbackImg],
+          });
+        }
+      }
+    }
+
     return Array.from(groups.values()).sort((a, b) =>
       b.dateKey.localeCompare(a.dateKey)
     );
   }, [entries, images]);
+
+  useEffect(() => {
+    for (const group of groupedByDate) {
+      for (const img of group.items) {
+        if (!imageDataUrls[img.id]) {
+          void loadImageUrl(img.id);
+        }
+      }
+    }
+  }, [groupedByDate, imageDataUrls, loadImageUrl]);
 
   return (
     <AppShell>

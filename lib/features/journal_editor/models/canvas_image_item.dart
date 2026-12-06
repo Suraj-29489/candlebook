@@ -75,6 +75,7 @@ class CanvasImageItem {
   }
 
   Map<String, dynamic> toJson() => {
+        'id': imageId,
         'imageId': imageId,
         'storagePath': storagePath,
         'x': x,
@@ -83,17 +84,25 @@ class CanvasImageItem {
         'height': height,
         'zIndex': zIndex,
         'lockAspect': lockAspect,
+        'lockAspectRatio': lockAspect,
         'naturalAspectRatio': naturalAspectRatio,
+        'aspectRatio': naturalAspectRatio,
       };
 
   static CanvasImageItem? tryFromJson(dynamic raw) {
     if (raw is! Map) return null;
-    final imageId = (raw['imageId'] as String?) ?? '';
+    final imageId =
+        ((raw['imageId'] as String?) ?? (raw['id'] as String?) ?? '').trim();
     if (imageId.isEmpty) return null;
 
     final w = ((raw['width'] as num?)?.toDouble() ?? 280.0).clamp(minWidth, 2400.0);
     final h = ((raw['height'] as num?)?.toDouble() ?? 190.0).clamp(minHeight, 2400.0);
-    final aspect = (raw['naturalAspectRatio'] as num?)?.toDouble() ?? (w / h);
+    final aspect = (raw['naturalAspectRatio'] as num?)?.toDouble() ??
+        (raw['aspectRatio'] as num?)?.toDouble() ??
+        (w / h);
+    final lock = (raw['lockAspect'] as bool?) ??
+        (raw['lockAspectRatio'] as bool?) ??
+        true;
 
     return CanvasImageItem(
       imageId: imageId,
@@ -103,7 +112,7 @@ class CanvasImageItem {
       width: w.toDouble(),
       height: h.toDouble(),
       zIndex: (raw['zIndex'] as num?)?.toInt() ?? 0,
-      lockAspect: (raw['lockAspect'] as bool?) ?? true,
+      lockAspect: lock,
       naturalAspectRatio: aspect > 0.05 ? aspect : 1.5,
     );
   }

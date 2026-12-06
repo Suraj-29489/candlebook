@@ -50,6 +50,11 @@ final journalRepositoryProvider = Provider<JournalRepository>((ref) {
     supabase: ref.watch(supabaseServiceProvider),
     connectivity: Connectivity(),
   );
+  final drive = ref.read(googleDriveServiceProvider);
+  repo.onResolveRemoteImage = (imageId) => drive.downloadImageById(
+        imageId: imageId,
+        interactiveAuthIfNeeded: false,
+      );
   ref.onDispose(repo.dispose);
   return repo;
 });
@@ -457,6 +462,10 @@ class SyncStatusState {
 }
 
 class SyncController extends Notifier<SyncStatusState> {
+  bool _syncInProgress = false;
+  bool _resyncQueued = false;
+  bool _resyncInteractive = false;
+
   @override
   SyncStatusState build() {
     final repo = ref.watch(journalRepositoryProvider);
@@ -465,82 +474,112 @@ class SyncController extends Notifier<SyncStatusState> {
   }
 
   Future<SyncSummary> syncNow({bool interactive = false}) async {
-    final user = ref.read(activeUserProvider);
-    state = SyncStatusState(
-      isSyncing: true,
-      lastSyncedAt: state.lastSyncedAt,
-      lastSummary: state.lastSummary,
-    );
-
-    SyncSummary summary;
-    if (AppConfig.isSupabaseConfigured) {
-      summary = await ref.read(journalRepositoryProvider).syncAll(user.id);
-    } else if (!user.isLocalOnly) {
-      try {
-        final repo = ref.read(journalRepositoryProvider);
-        final driveService = ref.read(googleDriveServiceProvider);
-        final driveState = ref.read(googleDriveBackupProvider);
-
-        if (interactive && !driveState.isConnected) {
-          await ref.read(googleDriveBackupProvider.notifier).connectDrive();
-        }
-
-        final pulled = await driveService.restoreFromDrive(
-          repo: repo,
-          userId: user.id,
-          strategy: RestoreConflictStrategy.preserveLocalMarkConflict,
-          updateIfRemoteNewer: true,
-          interactiveAuthIfNeeded: interactive,
-        );
-
-        final pushed = await driveService.backupEntries(
-          repo: repo,
-          userId: user.id,
-          interactiveAuthIfNeeded: false,
-        );
-
-        await repo.setSyncablePreference(
-          GoogleDriveBackupNotifier._prefLastBackupAt,
-          pushed.completedAt.toIso8601String(),
-          activeUserId: user.id,
-        );
-        await repo.setSyncablePreference(
-          GoogleDriveBackupNotifier._prefLastStatus,
-          'Synced (${pushed.backedUpEntries} backed up, ${pulled.restoredEntries} pulled)',
-          activeUserId: user.id,
-        );
-
-        summary = SyncSummary(
-          pushedEntries: pushed.backedUpEntries,
-          pulledEntries: pulled.restoredEntries,
-          uploadedImages: pushed.uploadedImages + pulled.restoredImages,
-          conflictsFound: pulled.markedForReview,
-        );
-      } catch (e) {
-        summary = SyncSummary(
-          pushedEntries: 0,
-          pulledEntries: 0,
-          uploadedImages: 0,
-          conflictsFound: 0,
-          errorMessage: e.toString(),
-        );
-      }
-    } else {
-      summary = const SyncSummary(
-        pushedEntries: 0,
-        pulledEntries: 0,
-        uploadedImages: 0,
-        conflictsFound: 0,
-      );
+    if (_syncInProgress) {
+      _resyncQueued = true;
+      if (interactive) _resyncInteractive = true;
+      return state.lastSummary ??
+          const SyncSummary(
+            pushedEntries: 0,
+            pulledEntries: 0,
+            uploadedImages: 0,
+            conflictsFound: 0,
+          );
     }
 
-    await ref.read(appPreferencesProvider.notifier).reload();
-    await ref.read(googleDriveBackupProvider.notifier).reloadMetadata();
-    state = SyncStatusState(
-      isSyncing: false,
-      lastSyncedAt: summary.hasErrors ? state.lastSyncedAt : DateTime.now(),
-      lastSummary: summary,
+    _syncInProgress = true;
+    var runInteractive = interactive;
+    SyncSummary summary = const SyncSummary(
+      pushedEntries: 0,
+      pulledEntries: 0,
+      uploadedImages: 0,
+      conflictsFound: 0,
     );
+
+    try {
+      do {
+        _resyncQueued = false;
+        final user = ref.read(activeUserProvider);
+        state = SyncStatusState(
+          isSyncing: true,
+          lastSyncedAt: state.lastSyncedAt,
+          lastSummary: state.lastSummary,
+        );
+
+        if (AppConfig.isSupabaseConfigured) {
+          summary = await ref.read(journalRepositoryProvider).syncAll(user.id);
+        } else if (!user.isLocalOnly) {
+          try {
+            final repo = ref.read(journalRepositoryProvider);
+            final driveService = ref.read(googleDriveServiceProvider);
+            final driveState = ref.read(googleDriveBackupProvider);
+
+            if (runInteractive && !driveState.isConnected) {
+              await ref.read(googleDriveBackupProvider.notifier).connectDrive();
+            }
+
+            final pulled = await driveService.restoreFromDrive(
+              repo: repo,
+              userId: user.id,
+              strategy: RestoreConflictStrategy.preserveLocalMarkConflict,
+              updateIfRemoteNewer: true,
+              interactiveAuthIfNeeded: runInteractive,
+            );
+
+            final pushed = await driveService.backupEntries(
+              repo: repo,
+              userId: user.id,
+              interactiveAuthIfNeeded: false,
+            );
+
+            await repo.setSyncablePreference(
+              GoogleDriveBackupNotifier._prefLastBackupAt,
+              pushed.completedAt.toIso8601String(),
+              activeUserId: user.id,
+            );
+            await repo.setSyncablePreference(
+              GoogleDriveBackupNotifier._prefLastStatus,
+              'Synced (${pushed.backedUpEntries} backed up, ${pulled.restoredEntries} pulled)',
+              activeUserId: user.id,
+            );
+
+            summary = SyncSummary(
+              pushedEntries: pushed.backedUpEntries,
+              pulledEntries: pulled.restoredEntries,
+              uploadedImages: pushed.uploadedImages + pulled.restoredImages,
+              conflictsFound: pulled.markedForReview,
+            );
+          } catch (e) {
+            summary = SyncSummary(
+              pushedEntries: 0,
+              pulledEntries: 0,
+              uploadedImages: 0,
+              conflictsFound: 0,
+              errorMessage: e.toString(),
+            );
+          }
+        }
+
+        await ref.read(appPreferencesProvider.notifier).reload();
+        await ref.read(googleDriveBackupProvider.notifier).reloadMetadata();
+        state = SyncStatusState(
+          isSyncing: _resyncQueued,
+          lastSyncedAt: summary.hasErrors ? state.lastSyncedAt : DateTime.now(),
+          lastSummary: summary,
+        );
+
+        runInteractive = _resyncInteractive;
+        _resyncInteractive = false;
+      } while (_resyncQueued);
+    } finally {
+      _syncInProgress = false;
+      if (state.isSyncing) {
+        state = SyncStatusState(
+          isSyncing: false,
+          lastSyncedAt: state.lastSyncedAt,
+          lastSummary: summary,
+        );
+      }
+    }
     return summary;
   }
 }
@@ -655,6 +694,9 @@ class GoogleDriveBackupNotifier extends Notifier<GoogleDriveBackupState> {
   Future<void> reloadMetadata() async {
     final repo = ref.read(journalRepositoryProvider);
     final email = (await repo.getPreference(_prefEmail))?.trim() ?? '';
+    final googleEmail =
+        (await repo.getPreference(AuthNotifier._prefGoogleEmail))?.trim() ?? '';
+    final effectiveEmail = email.isNotEmpty ? email : googleEmail;
     final name = (await repo.getPreference(_prefName))?.trim() ?? '';
     final autoRaw = await repo.getPreference(_prefAutoBackup);
     final lastAtRaw = await repo.getPreference(_prefLastBackupAt);
@@ -663,10 +705,11 @@ class GoogleDriveBackupNotifier extends Notifier<GoogleDriveBackupState> {
     final queue = await _loadPendingQueue();
 
     state = state.copyWith(
-      isConnected: email.isNotEmpty,
-      accountEmail: email.isEmpty ? null : email,
+      isConnected: effectiveEmail.isNotEmpty,
+      accountEmail: effectiveEmail.isEmpty ? null : effectiveEmail,
       accountName: name.isEmpty ? null : name,
-      autoBackupOnSave: autoRaw == 'true',
+      autoBackupOnSave:
+          effectiveEmail.isNotEmpty ? (autoRaw != 'false') : (autoRaw == 'true'),
       lastBackupAt: lastAtRaw != null ? DateTime.tryParse(lastAtRaw) : null,
       lastStatusMessage: lastStatus,
       pendingQueueCount: queue.length,
@@ -796,6 +839,10 @@ class GoogleDriveBackupNotifier extends Notifier<GoogleDriveBackupState> {
           summary: msg,
         ),
       );
+      final remaining = await _loadPendingQueue();
+      if (remaining.isNotEmpty) {
+        unawaited(_flushPendingQueue());
+      }
     } on GoogleDriveException catch (e) {
       state = state.copyWith(
         isBackingUp: false,
@@ -870,6 +917,10 @@ class GoogleDriveBackupNotifier extends Notifier<GoogleDriveBackupState> {
           summary: msg,
         ),
       );
+      final remaining = await _loadPendingQueue();
+      if (remaining.isNotEmpty) {
+        unawaited(_flushPendingQueue());
+      }
     } on GoogleDriveException catch (e) {
       if (e.kind == GoogleDriveErrorKind.network) {
         await _enqueuePendingEntry(savedEntry.id);

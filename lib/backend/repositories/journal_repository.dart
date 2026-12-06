@@ -51,6 +51,7 @@ class JournalRepository {
   Future<void> Function(JournalEntry savedEntry)? onEntrySaved;
   Future<void> Function()? onSettingsSynced;
   Future<void> Function()? onConnectivityRestored;
+  Future<Uint8List?> Function(String imageId)? onResolveRemoteImage;
 
   /// Non-secret user settings synchronized between Website and Android.
   static const Set<String> syncableSettingKeys = {
@@ -157,7 +158,8 @@ class JournalRepository {
         : await _local.getEntryByDateKey(userId, dateKey);
 
     final now = DateTime.now().toUtc();
-    final isOfflineUser = userId == 'local-guest' || !_supabase.isAvailable;
+    final isOfflineUser = userId == 'local-guest';
+    final canSyncSupabase = !isOfflineUser && _supabase.isAvailable;
 
     final nextEntry = JournalEntry(
       id: existing?.id ?? id ?? _uuid.v4(),
@@ -182,10 +184,10 @@ class JournalRepository {
     );
 
     final saved = await _local.upsertEntry(nextEntry);
-    if (triggerSync && !isOfflineUser && !saved.hasConflict) {
+    if (triggerSync && canSyncSupabase && !saved.hasConflict) {
       unawaited(syncAll(userId));
     }
-    if (triggerSync && onEntrySaved != null) {
+    if (triggerSync && onEntrySaved != null && !isOfflineUser && !saved.hasConflict) {
       unawaited(onEntrySaved!(saved));
     }
     return saved;
@@ -425,8 +427,20 @@ class JournalRepository {
       final bytes = await _supabase.downloadImageBytes(image.storagePath);
       if (bytes != null) {
         await _local.upsertImage(image.copyWith(localBytes: bytes));
+        return bytes;
       }
-      return bytes;
+    }
+    if (onResolveRemoteImage != null) {
+      final bytes = await onResolveRemoteImage!(image.id);
+      if (bytes != null && bytes.isNotEmpty) {
+        await _local.upsertImage(
+          image.copyWith(
+            localBytes: bytes,
+            uploadStatus: ImageUploadStatus.uploaded,
+          ),
+        );
+        return bytes;
+      }
     }
     return null;
   }

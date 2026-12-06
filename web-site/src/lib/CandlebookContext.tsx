@@ -139,6 +139,8 @@ export function CandlebookProvider({
   const [syncMessage, setSyncMessage] = useState<string | null>(null);
 
   const syncingRef = useRef(false);
+  const resyncQueuedRef = useRef(false);
+  const resyncInteractiveRef = useRef(false);
   const profileRef = useRef<UserProfile>(profile);
   const prefsRef = useRef<AppPreferencesState>(preferences);
   const objectUrlsRef = useRef<Map<string, string>>(new Map());
@@ -201,7 +203,12 @@ export function CandlebookProvider({
   const syncNow = useCallback(
     async (interactive = false) => {
       const active = profileRef.current;
-      if (active.isGuest || syncingRef.current) {
+      if (active.isGuest) {
+        return;
+      }
+      if (syncingRef.current) {
+        resyncQueuedRef.current = true;
+        if (interactive) resyncInteractiveRef.current = true;
         return;
       }
       if (typeof navigator !== 'undefined' && !navigator.onLine) {
@@ -211,57 +218,74 @@ export function CandlebookProvider({
       }
 
       syncingRef.current = true;
-      setSyncState('syncing');
-      setSyncMessage('Syncing with Google Drive...');
+      let runInteractive = interactive;
 
-      const { summary, preferences: syncedPrefs } =
-        await syncEngine.syncAllWithGoogleDrive(active.id, prefsRef.current, {
-          interactive,
-        });
+      try {
+        do {
+          resyncQueuedRef.current = false;
+          setSyncState('syncing');
+          setSyncMessage('Syncing with Google Drive...');
 
-      const hasToken = drive.hasActiveDriveAccess();
-      setHasDrivePermission(hasToken);
+          const { summary, preferences: syncedPrefs } =
+            await syncEngine.syncAllWithGoogleDrive(
+              profileRef.current.id,
+              prefsRef.current,
+              { interactive: runInteractive }
+            );
 
-      if (summary.errorMessage === 'DRIVE_AUTH_REQUIRED') {
+          const hasToken = drive.hasActiveDriveAccess();
+          setHasDrivePermission(hasToken);
+
+          if (summary.errorMessage === 'DRIVE_AUTH_REQUIRED') {
+            setSyncState('error');
+            setSyncMessage('Grant Drive Access');
+            break;
+          }
+
+          const token = drive.getCachedDriveToken();
+          const nowIso = new Date().toISOString();
+          const updatedPrefs: AppPreferencesState =
+            !summary.errorMessage &&
+            (summary.pushedEntries > 0 ||
+              summary.pulledEntries > 0 ||
+              summary.uploadedImages > 0)
+              ? {
+                  ...syncedPrefs,
+                  driveMetadata: {
+                    ...syncedPrefs.driveMetadata,
+                    connectedEmail:
+                      token?.email ?? syncedPrefs.driveMetadata.connectedEmail,
+                    connectedName:
+                      token?.name ?? syncedPrefs.driveMetadata.connectedName,
+                    lastBackupAt: nowIso,
+                    lastStatus: `Synced (${summary.pushedEntries} up, ${summary.pulledEntries} down)`,
+                  },
+                }
+              : syncedPrefs;
+
+          setPreferences(updatedPrefs);
+          prefsRef.current = updatedPrefs;
+          await localStore.savePreferences(updatedPrefs);
+          await loadLocalCollection(profileRef.current.id);
+
+          if (summary.errorMessage) {
+            setSyncState('error');
+            setSyncMessage(summary.errorMessage);
+          } else if (summary.conflictsFound > 0) {
+            setSyncState('error');
+            setSyncMessage(
+              `${summary.conflictsFound} page conflict needs review`
+            );
+          } else {
+            setSyncState('synced');
+            setSyncMessage(null);
+          }
+
+          runInteractive = resyncInteractiveRef.current;
+          resyncInteractiveRef.current = false;
+        } while (resyncQueuedRef.current);
+      } finally {
         syncingRef.current = false;
-        setSyncState('error');
-        setSyncMessage('Grant Drive Access');
-        return;
-      }
-
-      const token = drive.getCachedDriveToken();
-      const nowIso = new Date().toISOString();
-      const updatedPrefs: AppPreferencesState =
-        !summary.errorMessage && (summary.pushedEntries > 0 || summary.pulledEntries > 0 || summary.uploadedImages > 0)
-          ? {
-              ...syncedPrefs,
-              driveMetadata: {
-                ...syncedPrefs.driveMetadata,
-                connectedEmail:
-                  token?.email ?? syncedPrefs.driveMetadata.connectedEmail,
-                connectedName:
-                  token?.name ?? syncedPrefs.driveMetadata.connectedName,
-                lastBackupAt: nowIso,
-                lastStatus: `Synced (${summary.pushedEntries} up, ${summary.pulledEntries} down)`,
-              },
-            }
-          : syncedPrefs;
-
-      setPreferences(updatedPrefs);
-      prefsRef.current = updatedPrefs;
-      await localStore.savePreferences(updatedPrefs);
-      await loadLocalCollection(active.id);
-
-      syncingRef.current = false;
-      if (summary.errorMessage) {
-        setSyncState('error');
-        setSyncMessage(summary.errorMessage);
-      } else if (summary.conflictsFound > 0) {
-        setSyncState('error');
-        setSyncMessage(`${summary.conflictsFound} page conflict needs review`);
-      } else {
-        setSyncState('synced');
-        setSyncMessage(null);
       }
     },
     [loadLocalCollection]
@@ -359,6 +383,25 @@ export function CandlebookProvider({
         setImageDataUrls((prev) => ({ ...prev, [imageId]: objUrl }));
         return objUrl;
       }
+      // Fall back to fetching missing binary from Google Drive when signed in
+      if (!profileRef.current.isGuest) {
+        try {
+          const token = await drive.authorizeGoogleDrive(false);
+          const remoteBlob = await drive.findAndDownloadImageBlobById(
+            token,
+            imageId
+          );
+          if (remoteBlob) {
+            await localStore.saveImageBlob(imageId, remoteBlob);
+            const objUrl = URL.createObjectURL(remoteBlob);
+            objectUrlsRef.current.set(imageId, objUrl);
+            setImageDataUrls((prev) => ({ ...prev, [imageId]: objUrl }));
+            return objUrl;
+          }
+        } catch {
+          // Ignore silent Drive fetch failures
+        }
+      }
       return null;
     },
     [imageDataUrls]
@@ -432,8 +475,7 @@ export function CandlebookProvider({
         opts.triggerSync !== false &&
         !profileRef.current.isGuest &&
         prefsRef.current.driveMetadata.autoBackupEnabled &&
-        saved.syncStatus !== 'conflict' &&
-        drive.hasActiveDriveAccess()
+        saved.syncStatus !== 'conflict'
       ) {
         void syncNow(false);
       }
@@ -446,7 +488,7 @@ export function CandlebookProvider({
     async (entry) => {
       await syncEngine.deleteJournalEntry(entry);
       await loadLocalCollection(profileRef.current.id);
-      if (!profileRef.current.isGuest && drive.hasActiveDriveAccess()) {
+      if (!profileRef.current.isGuest) {
         void syncNow(false);
       }
     },
@@ -457,7 +499,7 @@ export function CandlebookProvider({
     async (entry, choice) => {
       const resolved = await syncEngine.resolveEntryConflict(entry, choice);
       await loadLocalCollection(profileRef.current.id);
-      if (!profileRef.current.isGuest && drive.hasActiveDriveAccess()) {
+      if (!profileRef.current.isGuest) {
         void syncNow(false);
       }
       return resolved;
@@ -472,7 +514,7 @@ export function CandlebookProvider({
         userId: profileRef.current.id,
       });
       await loadLocalCollection(profileRef.current.id);
-      if (!profileRef.current.isGuest && drive.hasActiveDriveAccess()) {
+      if (!profileRef.current.isGuest) {
         void syncNow(false);
       }
       return tag;
@@ -484,7 +526,7 @@ export function CandlebookProvider({
     async (tag) => {
       await syncEngine.deleteTag(tag);
       await loadLocalCollection(profileRef.current.id);
-      if (!profileRef.current.isGuest && drive.hasActiveDriveAccess()) {
+      if (!profileRef.current.isGuest) {
         void syncNow(false);
       }
     },
@@ -543,7 +585,7 @@ export function CandlebookProvider({
     async (image) => {
       await syncEngine.removeImageFromEntry(image);
       await loadLocalCollection(profileRef.current.id);
-      if (!profileRef.current.isGuest && drive.hasActiveDriveAccess()) {
+      if (!profileRef.current.isGuest) {
         void syncNow(false);
       }
     },
