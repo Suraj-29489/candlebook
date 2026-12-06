@@ -1,0 +1,147 @@
+'use client';
+
+import React, { useEffect, useMemo } from 'react';
+import Link from 'next/link';
+import { Images, ExternalLink } from 'lucide-react';
+import { AppShell } from '@/components/AppShell';
+import { NotebookPageCard } from '@/components/PaperCanvas';
+import { useCandlebook } from '@/lib/CandlebookContext';
+import { APP_CONSTANTS } from '@/lib/constants';
+import { formatShortDate, fromDateKey } from '@/lib/dateUtils';
+import { JournalImageRecord } from '@/types/journal';
+
+export default function GalleryPage() {
+  const { entries, images, imageDataUrls, loadImageUrl, isReady } =
+    useCandlebook();
+
+  useEffect(() => {
+    for (const img of images) {
+      if (!imageDataUrls[img.id]) {
+        void loadImageUrl(img.id);
+      }
+    }
+  }, [images, imageDataUrls, loadImageUrl]);
+
+  const groupedByDate = useMemo(() => {
+    const entryById = new Map(entries.map((e) => [e.id, e]));
+    const groups = new Map<
+      string,
+      {
+        dateKey: string;
+        title: string;
+        items: JournalImageRecord[];
+      }
+    >();
+
+    for (const img of images) {
+      const entry = entryById.get(img.entryId);
+      const dateKey = entry?.entryDateKey || img.createdAt.slice(0, 10);
+      const existing = groups.get(dateKey);
+      if (existing) {
+        existing.items.push(img);
+      } else {
+        groups.set(dateKey, {
+          dateKey,
+          title: entry?.title.trim() || APP_CONSTANTS.journalPageTitle,
+          items: [img],
+        });
+      }
+    }
+
+    return Array.from(groups.values()).sort((a, b) =>
+      b.dateKey.localeCompare(a.dateKey)
+    );
+  }, [entries, images]);
+
+  return (
+    <AppShell>
+      <div className="mx-auto max-w-[1160px] px-4 py-6 sm:px-7">
+        <header className="mb-6">
+          <h1 className="font-serif-editorial text-2xl font-bold text-[#432815] sm:text-3xl">
+            Chart Gallery
+          </h1>
+          <p className="mt-0.5 text-sm text-[#8C6B51]">
+            All screenshots pinned across your notebook pages, grouped by date
+          </p>
+        </header>
+
+        {!isReady ? (
+          <div className="py-12 text-center text-sm text-[#8C6B51]">
+            Loading screenshots...
+          </div>
+        ) : groupedByDate.length === 0 ? (
+          <NotebookPageCard className="flex flex-col items-center justify-center p-12 text-center">
+            <Images className="h-10 w-10 text-[#B3987E]" />
+            <h2 className="font-serif-editorial mt-3 text-lg font-bold text-[#432815]">
+              No screenshots saved yet
+            </h2>
+            <p className="mt-1 max-w-md text-sm text-[#8C6B51]">
+              Open any journal page and click &ldquo;Insert Screenshot&rdquo; to
+              crop and pin charts directly to your notebook.
+            </p>
+          </NotebookPageCard>
+        ) : (
+          <div className="space-y-6">
+            {groupedByDate.map((group) => (
+              <section key={group.dateKey}>
+                <div className="mb-3 flex items-center justify-between gap-2">
+                  <div>
+                    <h2 className="font-serif-editorial text-lg font-bold text-[#432815]">
+                      {formatShortDate(fromDateKey(group.dateKey))}
+                    </h2>
+                    <p className="text-xs text-[#8C6B51]">{group.title}</p>
+                  </div>
+                  <Link
+                    href={`/editor/${group.dateKey}`}
+                    className="inline-flex items-center gap-1 text-xs font-semibold text-[#704628] hover:underline"
+                  >
+                    <span>Open Page</span>
+                    <ExternalLink className="h-3.5 w-3.5" />
+                  </Link>
+                </div>
+
+                <div className="grid grid-cols-2 gap-3.5 sm:grid-cols-3 lg:grid-cols-4">
+                  {group.items.map((img) => {
+                    const url = imageDataUrls[img.id];
+                    return (
+                      <Link
+                        key={img.id}
+                        href={`/editor/${group.dateKey}`}
+                        className="group block overflow-hidden rounded-2xl border border-[#D6BE9F] bg-[#FFF9F0] shadow-sm transition hover:border-[#704628]"
+                      >
+                        <div className="aspect-[4/3] w-full overflow-hidden bg-[#F4E9D9]">
+                          {url ? (
+                            // eslint-disable-next-line @next/next/no-img-element
+                            <img
+                              src={url}
+                              alt={img.originalFilename || 'Chart screenshot'}
+                              className="h-full w-full object-cover transition duration-300 group-hover:scale-105"
+                            />
+                          ) : (
+                            <div className="flex h-full items-center justify-center text-xs text-[#8C6B51]">
+                              Loading...
+                            </div>
+                          )}
+                        </div>
+                        <div className="border-t border-[#E1CCB0] px-3 py-2">
+                          <p className="truncate text-xs font-medium text-[#68472E]">
+                            {img.originalFilename || 'Chart Screenshot'}
+                          </p>
+                          {img.width && img.height && (
+                            <p className="text-[10.5px] text-[#8C6B51]">
+                              {img.width} × {img.height}
+                            </p>
+                          )}
+                        </div>
+                      </Link>
+                    );
+                  })}
+                </div>
+              </section>
+            ))}
+          </div>
+        )}
+      </div>
+    </AppShell>
+  );
+}

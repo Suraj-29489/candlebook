@@ -1,0 +1,237 @@
+@import "tailwindcss";
+
+@font-face {
+  font-family: "PlusJakartaSans";
+  src: url("/fonts/PlusJakartaSans-Variable.ttf") format("truetype");
+  font-weight: 200 800;
+  font-style: normal;
+  font-display: swap;
+}
+
+@font-face {
+  font-family: "Lora";
+  src: url("/fonts/Lora-Variable.ttf") format("truetype");
+  font-weight: 400 700;
+  font-style: normal;
+  font-display: swap;
+}
+
+@font-face {
+  font-family: "Lora";
+  src: url("/fonts/Lora-Italic-Variable.ttf") format("truetype");
+  font-weight: 400 700;
+  font-style: italic;
+  font-display: swap;
+}
+
+@font-face {
+  font-family: "Caveat";
+  src: url("/fonts/Caveat-Variable.ttf") format("truetype");
+  font-weight: 400 700;
+  font-style: normal;
+  font-display: swap;
+}
+
+:root {
+  --cb-warm-cream: #F4E9D9;
+  --cb-deep-brown: #704628;
+  --cb-paper-beige: #E9D6BD;
+  --cb-notebook-white: #FFF9F0;
+  --cb-text-brown: #68472E;
+  --cb-dark-espresso: #432815;
+  --cb-muted-ink: #8C6B51;
+  --cb-faint-ink: #B3987E;
+  --cb-subtle-border: #D6BE9F;
+  --cb-warm-divider: #E1CCB0;
+  --cb-ruled-line: #E6D5BE;
+  --cb-margin-rule: #D99B93;
+  --cb-card-hover: #F0E1CC;
+  --cb-selected-tint: #E2CAAB;
+  --cb-badge-neutral: #8B5E3C;
+  --cb-sage-ink: #5D6F4B;
+  --cb-terracotta-alert: #A64B3A;
+  --cb-amber-sync: #B57C36;
+}
+
+@theme inline {
+  --color-background: var(--cb-warm-cream);
+  --color-foreground: var(--cb-dark-espresso);
+  --font-sans: "PlusJakartaSans", system-ui, -apple-system, sans-serif;
+  --font-serif: "Lora", Georgia, serif;
+  --font-handwriting: "Caveat", cursive;
+}
+
+html,
+body {
+  background-color: var(--cb-warm-cream);
+  color: var(--cb-dark-espresso);
+  font-family: "PlusJakartaSans", system-ui, -apple-system, sans-serif;
+  -webkit-font-smoothing: antialiased;
+}
+
+.font-serif-editorial {
+  font-family: "Lora", Georgia, serif;
+}
+
+.font-handwriting {
+  font-family: "Caveat", cursive;
+}
+
+/* Tactile stationery background grain matching PaperBackgroundPainter */
+.cb-paper-canvas {
+  background-color: var(--cb-canvas-bg, #F4E9D9);
+  background-image:
+    radial-gradient(ellipse at 50% 15%, rgba(255, 249, 240, 0.35) 0%, transparent 55%, rgba(233, 214, 189, 0.32) 100%),
+    radial-gradient(circle at 20px 32px, rgba(112, 70, 40, 0.025) 1px, transparent 1.2px),
+    radial-gradient(circle at 68px 84px, rgba(255, 249, 240, 0.16) 1px, transparent 1.2px);
+  background-size: 100% 100%, 120px 120px, 160px 160px;
+}
+
+.cb-notebook-card {
+  background-color: var(--cb-card-bg, #FFF9F0);
+  border: 1px solid #D6BE9F;
+  border-radius: 18px;
+  box-shadow:
+    0 6px 18px rgba(112, 70, 40, 0.13),
+    0 2px 6px rgba(112, 70, 40, 0.05);
+}
+
+/* Synchronized 32px ruled writing surface for Quill editor */
+.cb-ruled-paper-surface {
+  background-image: repeating-linear-gradient(
+    to bottom,
+    transparent 0px,
+    transparent 31px,
+    var(--cb-ruled-color, #E6D5BE) 31px,
+    var(--cb-ruled-color, #E6D5BE) 32px
+  );
+  background-size: 100% 32px;
+  background-position: 0 0;
+}
+
+/* Override Quill defaults to synchronize strictly to the 32px pitch */
+.cb-quill-host .ql-container {
+  border: none !important;
+  font-family: inherit !important;
+  font-size: inherit !important;
+}
+
+.cb-quill-host .ql-editor {
+  padding: 0 20px 96px 0 !important;
+  min-height: 544px; /* 17 ruled lines minimum */
+  line-height: 32px !important;
+  color: #432815;
+  outline: none;
+  font-size: var(--cb-editor-font-size, 15.5px);
+  font-family: var(--cb-editor-font-family, "PlusJakartaSans", system-ui, sans-serif);
+}
+
+.cb-quill-host .ql-editor.ql-blank::before {
+  left: 0 !important;
+  right: 20px !important;
+  top: 0 !important;
+  font-style: normal !important;
+  color: #B3987E !important;
+  line-height: 32px !important;
+}
+
+.cb-quill-host .ql-editor p,
+.cb-quill-host .ql-editor ol,
+.cb-quill-host .ql-editor ul,
+.cb-quill-host .ql-editor blockquote {
+  margin: 0 !important;
+  padding-top: 0 !important;
+  padding-bottom: 0 !important;
+  line-height: 32px !important;
+}
+
+.cb-quill-host .ql-editor h1 {
+  font-family: "Lora", Georgia, serif;
+  font-size: 24px;
+  font-weight: 700;
+  line-height: 32px !important;
+  margin: 0 !important;
+  color: #432815;
+}
+
+.cb-quill-host .ql-editor h2 {
+  font-family: "Lora", Georgia, serif;
+  font-size: 20px;
+  font-weight: 600;
+  line-height: 32px !important;
+  margin: 0 !important;
+  color: #432815;
+}
+
+.cb-quill-host .ql-editor h3 {
+  font-family: "PlusJakartaSans", sans-serif;
+  font-size: 17px;
+  font-weight: 700;
+  line-height: 32px !important;
+  margin: 0 !important;
+  color: #704628;
+}
+
+.cb-quill-host .ql-editor blockquote {
+  border-left: 3px solid #D99B93 !important;
+  padding-left: 12px !important;
+  color: #68472E;
+  font-style: italic;
+}
+
+.cb-quill-host .ql-editor ul,
+.cb-quill-host .ql-editor ol {
+  padding-left: 1.4rem !important;
+}
+
+.cb-quill-host .ql-editor li {
+  line-height: 32px !important;
+  margin: 0 !important;
+  padding: 0 !important;
+}
+
+.cb-quill-host .ql-editor .ql-size-small {
+  font-size: 13px;
+  line-height: 32px;
+}
+
+.cb-quill-host .ql-editor .ql-size-large {
+  font-size: 18px;
+  line-height: 32px;
+}
+
+.cb-quill-host .ql-editor .ql-size-huge {
+  font-size: 22px;
+  line-height: 32px;
+}
+
+.cb-divider-blot {
+  height: 32px;
+  display: flex;
+  align-items: center;
+  user-select: none;
+}
+
+.cb-divider-blot::after {
+  content: "";
+  display: block;
+  width: 100%;
+  height: 1px;
+  background-color: #D6BE9F;
+}
+
+/* Custom subtle scrollbars */
+::-webkit-scrollbar {
+  width: 8px;
+  height: 8px;
+}
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+::-webkit-scrollbar-thumb {
+  background: rgba(140, 107, 81, 0.3);
+  border-radius: 999px;
+}
+::-webkit-scrollbar-thumb:hover {
+  background: rgba(112, 70, 40, 0.45);
+}

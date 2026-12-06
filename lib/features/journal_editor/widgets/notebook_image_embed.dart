@@ -1,0 +1,403 @@
+import 'dart:convert';
+import 'dart:typed_data';
+import 'package:material_ui/material_ui.dart';
+import 'package:flutter_quill/flutter_quill.dart';
+import 'package:flutter_riverpod/flutter_riverpod.dart';
+import 'package:candlebook/core/theme/app_colors.dart';
+import 'package:candlebook/core/theme/app_theme.dart';
+import 'package:candlebook/shared/models/journal_image_model.dart';
+import 'package:candlebook/shared/providers/app_providers.dart';
+
+class NotebookImageEmbedPayload {
+  const NotebookImageEmbedPayload({
+    required this.imageId,
+    required this.storagePath,
+    this.displayWidth,
+    this.caption,
+  });
+
+  final String imageId;
+  final String storagePath;
+  final double? displayWidth;
+  final String? caption;
+
+  String toJsonString() => jsonEncode({
+        'imageId': imageId,
+        'storagePath': storagePath,
+        if (displayWidth != null) 'displayWidth': displayWidth,
+        if (caption != null && caption!.isNotEmpty) 'caption': caption,
+      });
+
+  static NotebookImageEmbedPayload? tryParse(dynamic data) {
+    try {
+      if (data is String) {
+        final decoded = jsonDecode(data);
+        if (decoded is Map<String, dynamic>) {
+          return NotebookImageEmbedPayload(
+            imageId: (decoded['imageId'] as String?) ?? '',
+            storagePath: (decoded['storagePath'] as String?) ?? '',
+            displayWidth: (decoded['displayWidth'] as num?)?.toDouble(),
+            caption: decoded['caption'] as String?,
+          );
+        }
+      } else if (data is Map) {
+        return NotebookImageEmbedPayload(
+          imageId: (data['imageId'] as String?) ?? '',
+          storagePath: (data['storagePath'] as String?) ?? '',
+          displayWidth: (data['displayWidth'] as num?)?.toDouble(),
+          caption: data['caption'] as String?,
+        );
+      }
+    } catch (_) {}
+    return null;
+  }
+}
+
+/// Custom Quill EmbedBuilder rendering cropped inline screenshots directly
+/// between paragraphs, with resize, replace, delete, and upload-retry controls.
+class NotebookImageEmbedBuilder extends EmbedBuilder {
+  NotebookImageEmbedBuilder({
+    required this.onResize,
+    required this.onReplace,
+    required this.onDelete,
+  });
+
+  static const String embedType = 'candlebook_image';
+
+  final Future<void> Function(
+    int offset,
+    NotebookImageEmbedPayload payload,
+    double nextWidth,
+  ) onResize;
+  final Future<void> Function(
+    int offset,
+    NotebookImageEmbedPayload payload,
+  ) onReplace;
+  final Future<void> Function(
+    int offset,
+    NotebookImageEmbedPayload payload,
+  ) onDelete;
+
+  @override
+  String get key => embedType;
+
+  @override
+  bool get expanded => false;
+
+  @override
+  Widget build(BuildContext context, EmbedContext embedContext) {
+    final payload = NotebookImageEmbedPayload.tryParse(embedContext.node.value.data);
+    if (payload == null || payload.imageId.isEmpty) {
+      return const SizedBox.shrink();
+    }
+
+    return _InlineNotebookImageCard(
+      payload: payload,
+      readOnly: embedContext.readOnly,
+      onResize: (w) => onResize(embedContext.node.offset, payload, w),
+      onReplace: () => onReplace(embedContext.node.offset, payload),
+      onDelete: () => onDelete(embedContext.node.offset, payload),
+    );
+  }
+}
+
+class _InlineNotebookImageCard extends ConsumerStatefulWidget {
+  const _InlineNotebookImageCard({
+    required this.payload,
+    required this.readOnly,
+    required this.onResize,
+    required this.onReplace,
+    required this.onDelete,
+  });
+
+  final NotebookImageEmbedPayload payload;
+  final bool readOnly;
+  final Future<void> Function(double nextWidth) onResize;
+  final Future<void> Function() onReplace;
+  final Future<void> Function() onDelete;
+
+  @override
+  ConsumerState<_InlineNotebookImageCard> createState() =>
+      _InlineNotebookImageCardState();
+}
+
+class _InlineNotebookImageCardState
+    extends ConsumerState<_InlineNotebookImageCard> {
+  JournalImageRecord? _record;
+  Uint8List? _bytes;
+  bool _loading = true;
+  bool _showControls = false;
+  bool _retrying = false;
+
+  @override
+  void initState() {
+    super.initState();
+    _loadImage();
+  }
+
+  @override
+  void didUpdateWidget(covariant _InlineNotebookImageCard oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.payload.imageId != widget.payload.imageId ||
+        oldWidget.payload.storagePath != widget.payload.storagePath) {
+      _loadImage();
+    }
+  }
+
+  Future<void> _loadImage() async {
+    setState(() => _loading = true);
+    final repo = ref.read(journalRepositoryProvider);
+    final rec = await repo.getImageById(widget.payload.imageId);
+    Uint8List? resolved;
+    if (rec != null) {
+      resolved = await repo.resolveImageBytes(rec);
+    } else if (widget.payload.storagePath.isNotEmpty) {
+      resolved = await ref
+          .read(supabaseServiceProvider)
+          .downloadImageBytes(widget.payload.storagePath);
+    }
+
+    if (!mounted) return;
+    setState(() {
+      _record = rec;
+      _bytes = resolved;
+      _loading = false;
+    });
+  }
+
+  Future<void> _retryUpload() async {
+    final rec = _record;
+    if (rec == null || _retrying) return;
+    setState(() => _retrying = true);
+    final updated = await ref.read(journalRepositoryProvider).uploadSingleImage(rec);
+    if (!mounted) return;
+    setState(() {
+      _record = updated;
+      _retrying = false;
+    });
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final maxAvailWidth = (MediaQuery.sizeOf(context).width - 96).clamp(180.0, 680.0);
+    final targetWidth =
+        (widget.payload.displayWidth ?? 420.0).clamp(160.0, maxAvailWidth);
+    final aspect = _record?.aspectRatio ?? 1.5;
+    final uploadFailed = _record?.uploadStatus == ImageUploadStatus.failed;
+
+    return Padding(
+      padding: const EdgeInsets.symmetric(vertical: 12),
+      child: Align(
+        alignment: Alignment.centerLeft,
+        child: SizedBox(
+          width: targetWidth,
+          child: MouseRegion(
+            onEnter: (_) => setState(() => _showControls = true),
+            onExit: (_) => setState(() => _showControls = false),
+            child: GestureDetector(
+              onTap: widget.readOnly
+                  ? null
+                  : () => setState(() => _showControls = !_showControls),
+              child: Container(
+                decoration: BoxDecoration(
+                  color: AppColors.notebookWhite,
+                  borderRadius: BorderRadius.circular(14),
+                  border: Border.all(
+                    color: _showControls
+                        ? AppColors.deepBrown
+                        : AppColors.subtleBorder,
+                    width: _showControls ? 1.5 : 1.0,
+                  ),
+                  boxShadow: const [
+                    BoxShadow(
+                      color: AppColors.parchmentShadow,
+                      blurRadius: 10,
+                      offset: Offset(0, 4),
+                    ),
+                  ],
+                ),
+                padding: const EdgeInsets.all(8),
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.stretch,
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    ClipRRect(
+                      borderRadius: BorderRadius.circular(10),
+                      child: _loading
+                          ? AspectRatio(
+                              aspectRatio: aspect,
+                              child: Container(
+                                color: AppColors.warmCream,
+                                alignment: Alignment.center,
+                                child: const CircularProgressIndicator(
+                                  strokeWidth: 2,
+                                  color: AppColors.deepBrown,
+                                ),
+                              ),
+                            )
+                          : _bytes != null
+                              ? Image.memory(
+                                  _bytes!,
+                                  fit: BoxFit.contain,
+                                  gaplessPlayback: true,
+                                )
+                              : AspectRatio(
+                                  aspectRatio: 16 / 9,
+                                  child: Container(
+                                    color: AppColors.warmCream,
+                                    padding: const EdgeInsets.all(16),
+                                    child: Column(
+                                      mainAxisAlignment:
+                                          MainAxisAlignment.center,
+                                      children: [
+                                        const Icon(
+                                          Icons.broken_image_outlined,
+                                          color: AppColors.mutedInk,
+                                          size: 28,
+                                        ),
+                                        const SizedBox(height: 6),
+                                        Text(
+                                          'Image unavailable offline',
+                                          style: AppTheme.sansStyle(
+                                            fontSize: 12.5,
+                                            color: AppColors.mutedInk,
+                                          ),
+                                        ),
+                                        const SizedBox(height: 6),
+                                        TextButton(
+                                          onPressed: _loadImage,
+                                          child: const Text('Reload'),
+                                        ),
+                                      ],
+                                    ),
+                                  ),
+                                ),
+                    ),
+                    if (uploadFailed)
+                      Padding(
+                        padding: const EdgeInsets.only(top: 8),
+                        child: Container(
+                          padding: const EdgeInsets.symmetric(
+                              horizontal: 10, vertical: 6),
+                          decoration: BoxDecoration(
+                            color: AppColors.terracottaAlert
+                                .withValues(alpha: 0.1),
+                            borderRadius: BorderRadius.circular(8),
+                          ),
+                          child: Row(
+                            children: [
+                              const Icon(
+                                Icons.cloud_off_rounded,
+                                size: 15,
+                                color: AppColors.terracottaAlert,
+                              ),
+                              const SizedBox(width: 6),
+                              Expanded(
+                                child: Text(
+                                  'Saved locally — upload failed',
+                                  style: AppTheme.sansStyle(
+                                    fontSize: 11.5,
+                                    fontWeight: FontWeight.w600,
+                                    color: AppColors.terracottaAlert,
+                                  ),
+                                ),
+                              ),
+                              TextButton(
+                                onPressed: _retrying ? null : _retryUpload,
+                                child: Text(_retrying ? 'Retrying…' : 'Retry'),
+                              ),
+                            ],
+                          ),
+                        ),
+                      ),
+                    if (!widget.readOnly && _showControls) ...[
+                      const SizedBox(height: 8),
+                      Container(
+                        padding: const EdgeInsets.symmetric(
+                            horizontal: 8, vertical: 6),
+                        decoration: BoxDecoration(
+                          color: AppColors.warmCream,
+                          borderRadius: BorderRadius.circular(10),
+                          border: Border.all(color: AppColors.warmDivider),
+                        ),
+                        child: Wrap(
+                          spacing: 6,
+                          runSpacing: 6,
+                          crossAxisAlignment: WrapCrossAlignment.center,
+                          children: [
+                            _SizeChip(
+                              label: 'S',
+                              onTap: () => widget.onResize(220),
+                            ),
+                            _SizeChip(
+                              label: 'M',
+                              onTap: () => widget.onResize(360),
+                            ),
+                            _SizeChip(
+                              label: 'L',
+                              onTap: () => widget.onResize(520),
+                            ),
+                            _SizeChip(
+                              label: 'Full',
+                              onTap: () => widget.onResize(maxAvailWidth),
+                            ),
+                            TextButton.icon(
+                              onPressed: widget.onReplace,
+                              icon: const Icon(Icons.crop_rotate_rounded,
+                                  size: 16),
+                              label: const Text('Replace'),
+                            ),
+                            TextButton.icon(
+                              onPressed: widget.onDelete,
+                              style: TextButton.styleFrom(
+                                foregroundColor: AppColors.terracottaAlert,
+                              ),
+                              icon: const Icon(Icons.delete_outline_rounded,
+                                  size: 16),
+                              label: const Text('Remove'),
+                            ),
+                          ],
+                        ),
+                      ),
+                    ],
+                  ],
+                ),
+              ),
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+class _SizeChip extends StatelessWidget {
+  const _SizeChip({required this.label, required this.onTap});
+
+  final String label;
+  final VoidCallback onTap;
+
+  @override
+  Widget build(BuildContext context) {
+    return InkWell(
+      onTap: onTap,
+      borderRadius: BorderRadius.circular(8),
+      child: Container(
+        padding: const EdgeInsets.symmetric(horizontal: 9, vertical: 5),
+        decoration: BoxDecoration(
+          color: AppColors.notebookWhite,
+          borderRadius: BorderRadius.circular(8),
+          border: Border.all(color: AppColors.subtleBorder),
+        ),
+        child: Text(
+          label,
+          style: AppTheme.sansStyle(
+            fontSize: 11.5,
+            fontWeight: FontWeight.w700,
+            color: AppColors.deepBrown,
+          ),
+        ),
+      ),
+    );
+  }
+}
