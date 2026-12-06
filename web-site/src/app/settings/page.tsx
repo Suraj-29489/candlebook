@@ -21,16 +21,14 @@ import { NotebookPageCard } from '@/components/PaperCanvas';
 import { useCandlebook } from '@/lib/CandlebookContext';
 import { APP_CONSTANTS, PAPER_THEME_CONFIG } from '@/lib/constants';
 import { formatDateTimeShort } from '@/lib/dateUtils';
-import {
-  DriveRestoreConflictMode,
-  isDriveWebOAuthConfigured,
-} from '@/lib/googleDriveService';
+import { DriveRestoreConflictMode } from '@/lib/googleDriveService';
 import { PaperTheme, WritingFontFamily } from '@/types/journal';
 
 export default function SettingsPage() {
   const {
     profile,
     isGuest,
+    isGoogleAuthReady,
     hasDrivePermission,
     preferences,
     syncNow,
@@ -54,7 +52,7 @@ export default function SettingsPage() {
   const archiveInputRef = useRef<HTMLInputElement | null>(null);
 
   const driveMeta = preferences.driveMetadata;
-  const driveReady = isDriveWebOAuthConfigured();
+  const driveReady = isGoogleAuthReady;
 
   const runAction = async (label: string, fn: () => Promise<void>) => {
     setBusyAction(label);
