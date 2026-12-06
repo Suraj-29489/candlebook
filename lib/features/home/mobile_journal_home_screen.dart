@@ -84,7 +84,7 @@ class MobileJournalHomeScreen extends ConsumerWidget {
                         ? () => context.push('/auth')
                         : () => ref
                             .read(syncControllerProvider.notifier)
-                            .syncNow(),
+                            .syncNow(interactive: true),
                   ),
                 ],
               ),

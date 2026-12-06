@@ -1,5 +1,6 @@
 import 'dart:convert';
 import 'dart:typed_data';
+import 'package:candlebook/features/journal_editor/models/notebook_document_codec.dart';
 import 'package:candlebook/shared/models/journal_entry_model.dart';
 import 'package:candlebook/shared/models/journal_image_model.dart';
 import 'package:candlebook/shared/models/journal_tag_model.dart';
@@ -206,8 +207,10 @@ class CandlebookBackupCodec {
 
     return {
       'formatVersion': formatVersion,
+      'schemaVersion': formatVersion,
       'app': 'candlebook',
       'schema': entrySchema,
+      'dateKey': entry.entryDateKey,
       'backedUpAt': DateTime.now().toUtc().toIso8601String(),
       'entry': {
         'id': entry.id,
@@ -264,7 +267,7 @@ class CandlebookBackupCodec {
       );
     }
 
-    final version = rootDynamic['formatVersion'];
+    final version = rootDynamic['formatVersion'] ?? rootDynamic['schemaVersion'];
     if (version is! int || version > formatVersion) {
       throw const GoogleDriveException(
         GoogleDriveErrorKind.corruptData,
@@ -280,7 +283,10 @@ class CandlebookBackupCodec {
       );
     }
 
-    final dateKey = (entryMap['entryDateKey'] as String?)?.trim() ?? '';
+    final dateKey = ((entryMap['entryDateKey'] as String?) ??
+            (rootDynamic['dateKey'] as String?) ??
+            '')
+        .trim();
     if (dateKey.length != 10) {
       throw const GoogleDriveException(
         GoogleDriveErrorKind.corruptData,
@@ -331,6 +337,23 @@ class CandlebookBackupCodec {
             height: (rawImg['height'] as num?)?.toInt() ?? 0,
             displayWidth: (rawImg['displayWidth'] as num?)?.toDouble(),
             inlineBase64: rawImg['base64Png'] as String?,
+          ),
+        );
+      }
+    }
+
+    final seenImageIds = images.map((im) => im.id).toSet();
+    final decodedDoc = NotebookDocumentCodec.decode(contentJson);
+    for (final ci in decodedDoc.canvasImages) {
+      if (seenImageIds.add(ci.imageId)) {
+        images.add(
+          BackedUpImageMeta(
+            id: ci.imageId,
+            driveFileName: '${ci.imageId}.png',
+            originalFilename: 'chart_crop.png',
+            width: ci.width.round(),
+            height: ci.height.round(),
+            displayWidth: ci.width,
           ),
         );
       }

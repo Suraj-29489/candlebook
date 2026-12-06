@@ -3,7 +3,6 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:go_router/go_router.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:candlebook/backend/google_drive/google_drive_models.dart';
-import 'package:candlebook/core/config/app_config.dart';
 import 'package:candlebook/core/constants/app_constants.dart';
 import 'package:candlebook/core/theme/app_colors.dart';
 import 'package:candlebook/core/theme/app_theme.dart';
@@ -396,12 +395,47 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
                                   ],
                                 ),
                               ),
-                              if (!user.isLocalOnly)
+                              if (!user.isLocalOnly) ...[
+                                IconButton(
+                                  tooltip: 'Manual clock sync with Drive',
+                                  onPressed: syncState.isSyncing
+                                      ? null
+                                      : () async {
+                                          final summary = await ref
+                                              .read(syncControllerProvider
+                                                  .notifier)
+                                              .syncNow(interactive: true);
+                                          if (!context.mounted) return;
+                                          ScaffoldMessenger.of(context)
+                                              .showSnackBar(
+                                            SnackBar(
+                                              content: Text(
+                                                summary.hasErrors
+                                                    ? 'Sync error: ${summary.errorMessage}'
+                                                    : 'Synced (${summary.pulledEntries} pulled, ${summary.pushedEntries} backed up, ${summary.uploadedImages} images)',
+                                              ),
+                                            ),
+                                          );
+                                        },
+                                  icon: syncState.isSyncing
+                                      ? const SizedBox(
+                                          width: 18,
+                                          height: 18,
+                                          child: CircularProgressIndicator(
+                                            strokeWidth: 2,
+                                            color: AppColors.deepBrown,
+                                          ),
+                                        )
+                                      : const Icon(
+                                          Icons.history_toggle_off_rounded,
+                                        ),
+                                ),
                                 IconButton(
                                   tooltip: 'Edit name',
                                   onPressed: _editDisplayName,
                                   icon: const Icon(Icons.edit_outlined),
                                 ),
+                              ],
                             ],
                           ),
                           const SizedBox(height: 16),
@@ -425,33 +459,36 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
                                   label: const Text('Sign In with Google'),
                                 )
                               else ...[
-                                if (AppConfig.isSupabaseConfigured)
-                                  FilledButton.icon(
-                                    onPressed: syncState.isSyncing
-                                        ? null
-                                        : () async {
-                                            final summary = await ref
-                                                .read(syncControllerProvider
-                                                    .notifier)
-                                                .syncNow();
-                                            if (!context.mounted) return;
-                                            ScaffoldMessenger.of(context)
-                                                .showSnackBar(
-                                              SnackBar(
-                                                content: Text(
-                                                  summary.hasErrors
-                                                      ? 'Sync error: ${summary.errorMessage}'
-                                                      : 'Synced (${summary.pushedEntries} pushed, ${summary.pulledEntries} pulled, ${summary.uploadedImages} images uploaded)',
-                                                ),
+                                FilledButton.icon(
+                                  onPressed: syncState.isSyncing
+                                      ? null
+                                      : () async {
+                                          final summary = await ref
+                                              .read(syncControllerProvider
+                                                  .notifier)
+                                              .syncNow(interactive: true);
+                                          if (!context.mounted) return;
+                                          ScaffoldMessenger.of(context)
+                                              .showSnackBar(
+                                            SnackBar(
+                                              content: Text(
+                                                summary.hasErrors
+                                                    ? 'Sync error: ${summary.errorMessage}'
+                                                    : 'Synced (${summary.pulledEntries} pulled, ${summary.pushedEntries} backed up, ${summary.uploadedImages} images)',
                                               ),
-                                            );
-                                          },
-                                    icon: const Icon(Icons.sync_rounded,
-                                        size: 18),
-                                    label: Text(syncState.isSyncing
-                                        ? 'Syncing…'
-                                        : 'Sync Now'),
+                                            ),
+                                          );
+                                        },
+                                  icon: const Icon(
+                                    Icons.history_toggle_off_rounded,
+                                    size: 18,
                                   ),
+                                  label: Text(
+                                    syncState.isSyncing
+                                        ? 'Syncing…'
+                                        : 'Sync Now',
+                                  ),
+                                ),
                                 OutlinedButton(
                                   onPressed: () => ref
                                       .read(activeUserProvider.notifier)
@@ -463,12 +500,22 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
                           ),
                           if (syncState.lastSyncedAt != null) ...[
                             const SizedBox(height: 10),
-                            Text(
-                              'Last synchronized: ${_formatTimestamp(syncState.lastSyncedAt!)}',
-                              style: AppTheme.sansStyle(
-                                fontSize: 12,
-                                color: AppColors.mutedInk,
-                              ),
+                            Row(
+                              children: [
+                                const Icon(
+                                  Icons.schedule_rounded,
+                                  size: 14,
+                                  color: AppColors.mutedInk,
+                                ),
+                                const SizedBox(width: 6),
+                                Text(
+                                  'Last synchronized: ${_formatTimestamp(syncState.lastSyncedAt!)}',
+                                  style: AppTheme.sansStyle(
+                                    fontSize: 12,
+                                    color: AppColors.mutedInk,
+                                  ),
+                                ),
+                              ],
                             ),
                           ],
                           const SizedBox(height: 12),

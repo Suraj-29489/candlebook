@@ -11,6 +11,7 @@ import 'package:candlebook/backend/local/app_database.dart';
 import 'package:candlebook/backend/local/local_journal_store.dart';
 import 'package:candlebook/backend/repositories/journal_repository.dart';
 import 'package:candlebook/backend/supabase/supabase_service.dart';
+import 'package:candlebook/core/config/app_config.dart';
 import 'package:candlebook/core/utilities/date_utils.dart';
 import 'package:candlebook/shared/models/app_preferences_model.dart';
 import 'package:candlebook/shared/models/journal_entry_model.dart';
@@ -150,6 +151,13 @@ class AuthNotifier extends Notifier<UserProfile> {
       if (refreshed != null) {
         final profile = await _adoptGoogleAccount(refreshed);
         state = profile;
+        unawaited(
+          ref.read(syncControllerProvider.notifier).syncNow(interactive: false),
+        );
+      } else {
+        unawaited(
+          ref.read(syncControllerProvider.notifier).syncNow(interactive: false),
+        );
       }
     } else {
       state = UserProfile.guest;
@@ -239,6 +247,9 @@ class AuthNotifier extends Notifier<UserProfile> {
     final account = await google.signInWithGoogleAccount();
     final profile = await _adoptGoogleAccount(account);
     state = profile;
+    unawaited(
+      ref.read(syncControllerProvider.notifier).syncNow(interactive: false),
+    );
     return true;
   }
 
@@ -453,14 +464,76 @@ class SyncController extends Notifier<SyncStatusState> {
     return const SyncStatusState();
   }
 
-  Future<SyncSummary> syncNow() async {
+  Future<SyncSummary> syncNow({bool interactive = false}) async {
     final user = ref.read(activeUserProvider);
     state = SyncStatusState(
       isSyncing: true,
       lastSyncedAt: state.lastSyncedAt,
       lastSummary: state.lastSummary,
     );
-    final summary = await ref.read(journalRepositoryProvider).syncAll(user.id);
+
+    SyncSummary summary;
+    if (AppConfig.isSupabaseConfigured) {
+      summary = await ref.read(journalRepositoryProvider).syncAll(user.id);
+    } else if (!user.isLocalOnly) {
+      try {
+        final repo = ref.read(journalRepositoryProvider);
+        final driveService = ref.read(googleDriveServiceProvider);
+        final driveState = ref.read(googleDriveBackupProvider);
+
+        if (interactive && !driveState.isConnected) {
+          await ref.read(googleDriveBackupProvider.notifier).connectDrive();
+        }
+
+        final pulled = await driveService.restoreFromDrive(
+          repo: repo,
+          userId: user.id,
+          strategy: RestoreConflictStrategy.preserveLocalMarkConflict,
+          updateIfRemoteNewer: true,
+          interactiveAuthIfNeeded: interactive,
+        );
+
+        final pushed = await driveService.backupEntries(
+          repo: repo,
+          userId: user.id,
+          interactiveAuthIfNeeded: false,
+        );
+
+        await repo.setSyncablePreference(
+          GoogleDriveBackupNotifier._prefLastBackupAt,
+          pushed.completedAt.toIso8601String(),
+          activeUserId: user.id,
+        );
+        await repo.setSyncablePreference(
+          GoogleDriveBackupNotifier._prefLastStatus,
+          'Synced (${pushed.backedUpEntries} backed up, ${pulled.restoredEntries} pulled)',
+          activeUserId: user.id,
+        );
+
+        summary = SyncSummary(
+          pushedEntries: pushed.backedUpEntries,
+          pulledEntries: pulled.restoredEntries,
+          uploadedImages: pushed.uploadedImages + pulled.restoredImages,
+          conflictsFound: pulled.markedForReview,
+        );
+      } catch (e) {
+        summary = SyncSummary(
+          pushedEntries: 0,
+          pulledEntries: 0,
+          uploadedImages: 0,
+          conflictsFound: 0,
+          errorMessage: e.toString(),
+        );
+      }
+    } else {
+      summary = const SyncSummary(
+        pushedEntries: 0,
+        pulledEntries: 0,
+        uploadedImages: 0,
+        conflictsFound: 0,
+      );
+    }
+
     await ref.read(appPreferencesProvider.notifier).reload();
     await ref.read(googleDriveBackupProvider.notifier).reloadMetadata();
     state = SyncStatusState(
@@ -846,6 +919,9 @@ class GoogleDriveBackupNotifier extends Notifier<GoogleDriveBackupState> {
         accountName: info.displayName,
         lastStatusMessage: msg,
         clearError: true,
+      );
+      unawaited(
+        ref.read(syncControllerProvider.notifier).syncNow(interactive: false),
       );
       return info;
     } on GoogleDriveException catch (e) {

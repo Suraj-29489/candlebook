@@ -260,11 +260,14 @@ export function RuledJournalEditor({ dateKey }: { dateKey: string }) {
   }, [dateKey, existingEntry, isDirty, isReady, preferences.defaultMarginLine]);
 
   const performSave = useCallback(
-    async (triggerSync = true) => {
+    async (triggerSync = true, overrideCanvasImages?: CanvasImageItem[]) => {
       const currentOps = quillRef.current
         ? ((quillRef.current.getContents().ops || []) as QuillDeltaOp[])
         : opsState;
-      const encoded = encodeNotebookDocument(currentOps, canvasImages);
+      const encoded = encodeNotebookDocument(
+        currentOps,
+        overrideCanvasImages ?? canvasImages
+      );
       const plain = deltaToPlainText(currentOps);
 
       setSaveStateLabel('Saving...');
@@ -401,7 +404,7 @@ export function RuledJournalEditor({ dateKey }: { dateKey: string }) {
           : it
       );
       setCanvasImages(nextItems);
-      markDirty();
+      await performSave(true, nextItems);
       return;
     }
 
@@ -434,9 +437,10 @@ export function RuledJournalEditor({ dateKey }: { dateKey: string }) {
       zIndex: maxZ + 1,
     };
 
-    setCanvasImages((prev) => [...prev, newCanvasItem]);
+    const nextItems = [...canvasImages, newCanvasItem];
+    setCanvasImages(nextItems);
     setSelectedCanvasId(newCanvasItem.id);
-    markDirty();
+    await performSave(true, nextItems);
   };
 
   const handleDeleteEntry = async () => {

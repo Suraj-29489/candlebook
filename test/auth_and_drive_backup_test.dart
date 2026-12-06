@@ -210,9 +210,13 @@ void main() {
     final backupSummary = await drive.backupEntries(repo: repo, userId: userId);
     expect(backupSummary.backedUpEntries, 1);
     expect(backupSummary.uploadedImages, 1);
-    expect(createdFolders, ['Candlebook', '2026', '2026-12', 'images']);
+    expect(createdFolders, ['Candlebook', '2026', '2026-12', '2026-12-05', 'images']);
     expect(uploadedNames, contains('2026-12-05.candlebook.v1.json'));
     expect(uploadedNames, contains('candlebook-manifest.v1.json'));
+
+    // Re-running backup must reuse existing folders without creating duplicates
+    await drive.backupEntries(repo: repo, userId: userId);
+    expect(createdFolders.length, 5);
 
     // Restore into a fresh empty local store
     final restoreDb = AppDatabase.forTesting(NativeDatabase.memory());

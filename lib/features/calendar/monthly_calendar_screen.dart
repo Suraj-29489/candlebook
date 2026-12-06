@@ -148,7 +148,7 @@ class _MonthlyCalendarScreenState extends ConsumerState<MonthlyCalendarScreen> {
                                 ? () => context.push('/auth')
                                 : () => ref
                                     .read(syncControllerProvider.notifier)
-                                    .syncNow(),
+                                    .syncNow(interactive: true),
                           ),
                           FilledButton.icon(
                             onPressed: () => _openEditorForDate(DateTime.now()),

@@ -8,7 +8,8 @@ import { NotebookPageCard } from '@/components/PaperCanvas';
 import { useCandlebook } from '@/lib/CandlebookContext';
 import { APP_CONSTANTS } from '@/lib/constants';
 import { formatShortDate, fromDateKey } from '@/lib/dateUtils';
-import { JournalImageRecord } from '@/types/journal';
+import { decodeNotebookDocument } from '@/lib/notebookCodec';
+import { JournalEntry, JournalImageRecord } from '@/types/journal';
 
 export default function GalleryPage() {
   const { entries, images, imageDataUrls, loadImageUrl, isReady } =
@@ -24,6 +25,14 @@ export default function GalleryPage() {
 
   const groupedByDate = useMemo(() => {
     const entryById = new Map(entries.map((e) => [e.id, e]));
+    const entryByImageId = new Map<string, JournalEntry>();
+    for (const e of entries) {
+      const decoded = decodeNotebookDocument(e.contentJson);
+      for (const ci of decoded.canvasImages) {
+        entryByImageId.set(ci.imageId, e);
+      }
+    }
+
     const groups = new Map<
       string,
       {
@@ -34,7 +43,8 @@ export default function GalleryPage() {
     >();
 
     for (const img of images) {
-      const entry = entryById.get(img.entryId);
+      const entry =
+        entryById.get(img.entryId) ?? entryByImageId.get(img.id);
       const dateKey = entry?.entryDateKey || img.createdAt.slice(0, 10);
       const existing = groups.get(dateKey);
       if (existing) {

@@ -9,10 +9,6 @@ export const metadata: Metadata = {
   },
   description:
     'Quiet pages for deliberate reflection. A ruled-paper trading journal for daily market notes, mindset tracking, and chart screenshots.',
-  icons: {
-    icon: '/icons/app_icon.png',
-    apple: '/icons/app_icon.png',
-  },
 };
 
 export default function RootLayout({

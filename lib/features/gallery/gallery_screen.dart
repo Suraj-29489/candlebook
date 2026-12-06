@@ -5,6 +5,7 @@ import 'package:go_router/go_router.dart';
 import 'package:candlebook/core/theme/app_colors.dart';
 import 'package:candlebook/core/theme/app_theme.dart';
 import 'package:candlebook/core/utilities/date_utils.dart';
+import 'package:candlebook/features/journal_editor/models/notebook_document_codec.dart';
 import 'package:candlebook/shared/models/journal_entry_model.dart';
 import 'package:candlebook/shared/models/journal_image_model.dart';
 import 'package:candlebook/shared/providers/app_providers.dart';
@@ -22,11 +23,18 @@ class GalleryScreen extends ConsumerWidget {
     final entries =
         ref.watch(journalEntriesProvider).value ?? const <JournalEntry>[];
     final entryById = {for (final e in entries) e.id: e};
+    final entryByImageId = <String, JournalEntry>{};
+    for (final e in entries) {
+      final decoded = NotebookDocumentCodec.decode(e.contentJson);
+      for (final ci in decoded.canvasImages) {
+        entryByImageId[ci.imageId] = e;
+      }
+    }
 
     // Group images by their associated entry date key (newest first).
     final grouped = <String, List<JournalImageRecord>>{};
     for (final img in images) {
-      final entry = entryById[img.entryId];
+      final entry = entryById[img.entryId] ?? entryByImageId[img.id];
       if (entry == null) continue;
       grouped.putIfAbsent(entry.entryDateKey, () => []).add(img);
     }

@@ -275,8 +275,14 @@ export async function syncAllWithGoogleDrive(
       }
     }
 
-    const remoteTags = remoteState.manifest?.tags ?? [];
-    for (const rt of remoteTags) {
+    const remoteTagsMap = new Map<string, JournalTag>();
+    for (const rt of remoteState.manifest?.tags ?? []) {
+      remoteTagsMap.set(rt.id, rt);
+    }
+    for (const rt of remoteState.entryTags) {
+      remoteTagsMap.set(rt.id, rt);
+    }
+    for (const rt of remoteTagsMap.values()) {
       if (deletedTagIds.has(rt.id)) continue;
       const localMatch = localTags.find((t) => t.id === rt.id);
       if (!localMatch || localMatch.syncStatus === 'synced') {
@@ -284,7 +290,12 @@ export async function syncAllWithGoogleDrive(
       }
     }
 
-    // 3. Upload pending images to Drive/images/<id>.png & prune deleted images
+    const allTagsNow = await localStore.getAllTags(userId);
+    const tagsByIdNow = new Map(allTagsNow.map((t) => [t.id, t]));
+    const preEntries = await localStore.getAllEntriesIncludingDeleted(userId);
+    const entryByIdPre = new Map(preEntries.map((e) => [e.id, e]));
+
+    // 3. Upload pending images to Drive date-wise folder & prune deleted images
     const localImages =
       await localStore.getAllImagesIncludingDeleted(userId);
     for (const img of localImages) {
@@ -294,34 +305,10 @@ export async function syncAllWithGoogleDrive(
       } else if (img.syncStatus === 'pendingUpsert') {
         const dataUrl = await localStore.getImageDataUrl(img.id);
         if (dataUrl) {
-          await drive.pushImageToDrive(token, img.id, dataUrl);
+          const ownerDateKey = entryByIdPre.get(img.entryId)?.entryDateKey;
+          await drive.pushImageToDrive(token, img.id, dataUrl, ownerDateKey);
           await localStore.upsertImageRecord({ ...img, syncStatus: 'synced' });
           uploadedImages += 1;
-        }
-      }
-    }
-
-    // Download missing remote images from Drive
-    const remoteImages = remoteState.manifest?.images ?? [];
-    for (const ri of remoteImages) {
-      if (ri.deletedAt || deletedImageIds.has(ri.id)) continue;
-      await localStore.upsertImageRecord({
-        ...ri,
-        userId,
-        storagePath: `${userId}/${ri.entryId}/${ri.id}.png`,
-        syncStatus: 'synced',
-      });
-      const existingData = await localStore.getImageDataUrl(ri.id);
-      if (!existingData) {
-        const driveId = remoteState.imageFilesByName.get(`${ri.id}.png`);
-        if (driveId) {
-          const dataUrl = await drive.downloadDriveImageDataUrl(
-            token,
-            driveId
-          );
-          if (dataUrl) {
-            await localStore.saveImageBytes(ri.id, dataUrl);
-          }
         }
       }
     }
@@ -369,7 +356,18 @@ export async function syncAllWithGoogleDrive(
           });
           conflictsFound += 1;
         } else {
-          await drive.pushEntryToDrive(token, localEntry);
+          const resolvedTags = localEntry.tagIds
+            .map((id) => tagsByIdNow.get(id))
+            .filter((t): t is JournalTag => Boolean(t));
+          const imagesForEntry = await localStore.getImagesForEntry(
+            localEntry.id
+          );
+          await drive.pushEntryToDrive(
+            token,
+            localEntry,
+            resolvedTags,
+            imagesForEntry
+          );
           await localStore.upsertEntry({
             ...localEntry,
             baseUpdatedAt: localEntry.updatedAt,
@@ -397,8 +395,59 @@ export async function syncAllWithGoogleDrive(
         localMatch.syncStatus === 'synced' &&
         remoteEntry.updatedAt > localMatch.updatedAt
       ) {
-        await localStore.upsertEntry(remoteEntry);
+        await localStore.upsertEntry({
+          ...remoteEntry,
+          id: localMatch.id,
+        });
         pulledEntries += 1;
+      }
+    }
+
+    // Download missing remote images (from BOTH manifest & per-entry metadata)
+    const afterPullEntries = await localStore.getAllEntries(userId);
+    const localAfterById = new Map(afterPullEntries.map((e) => [e.id, e]));
+    const localAfterByDate = new Map(
+      afterPullEntries.map((e) => [e.entryDateKey, e])
+    );
+    const remoteById = new Map(remoteState.entries.map((e) => [e.id, e]));
+
+    const remoteImagesMap = new Map<string, JournalImageRecord>();
+    for (const ri of remoteState.manifest?.images ?? []) {
+      remoteImagesMap.set(ri.id, ri);
+    }
+    for (const ri of remoteState.entryImages) {
+      remoteImagesMap.set(ri.id, ri);
+    }
+
+    for (const ri of remoteImagesMap.values()) {
+      if (ri.deletedAt || deletedImageIds.has(ri.id)) continue;
+      const remoteOwner = remoteById.get(ri.entryId);
+      const localOwner =
+        localAfterById.get(ri.entryId) ??
+        (remoteOwner
+          ? localAfterByDate.get(remoteOwner.entryDateKey)
+          : undefined);
+      const resolvedEntryId = localOwner?.id ?? ri.entryId;
+
+      await localStore.upsertImageRecord({
+        ...ri,
+        userId,
+        entryId: resolvedEntryId,
+        storagePath: `${userId}/${resolvedEntryId}/${ri.id}.png`,
+        syncStatus: 'synced',
+      });
+      const existingData = await localStore.getImageDataUrl(ri.id);
+      if (!existingData) {
+        const driveId = remoteState.imageFilesByName.get(`${ri.id}.png`);
+        if (driveId) {
+          const dataUrl = await drive.downloadDriveImageDataUrl(
+            token,
+            driveId
+          );
+          if (dataUrl) {
+            await localStore.saveImageBytes(ri.id, dataUrl);
+          }
+        }
       }
     }
 
