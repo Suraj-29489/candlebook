@@ -9,7 +9,9 @@ import 'package:candlebook/backend/local/local_journal_store.dart';
 import 'package:candlebook/backend/repositories/journal_repository.dart';
 import 'package:candlebook/core/constants/app_constants.dart';
 import 'package:candlebook/core/theme/app_theme.dart';
+import 'package:candlebook/features/gallery/gallery_screen.dart';
 import 'package:candlebook/features/journal_editor/journal_editor_screen.dart';
+import 'package:candlebook/features/journal_editor/models/notebook_document_codec.dart';
 import 'package:candlebook/features/journal_editor/widgets/synchronized_ruled_lines.dart';
 import 'package:candlebook/shared/providers/app_providers.dart';
 import 'package:candlebook/shared/widgets/paper_background.dart';
@@ -224,6 +226,105 @@ void main() {
       expect(find.byType(ErrorWidget), findsNothing);
       expect(find.byType(QuillEditor), findsOneWidget);
       expect(find.textContaining('nfp day', findRichText: true), findsOneWidget);
+
+      await tester.pumpWidget(const SizedBox.shrink());
+      await tester.pump(const Duration(milliseconds: 50));
+    },
+  );
+
+  testWidgets(
+    'JournalEditorScreen and GalleryScreen render and hydrate Website inline base64 images between paragraphs',
+    (tester) async {
+      tester.view.physicalSize = const Size(412, 915);
+      tester.view.devicePixelRatio = 1.0;
+      addTearDown(tester.view.resetPhysicalSize);
+
+      // Minimal valid 1x1 PNG data URIs (distinct payloads -> distinct IDs)
+      const png1B64 =
+          'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=';
+      const png2B64 =
+          'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==';
+      const dataUri1 = 'data:image/png;base64,$png1B64';
+      const dataUri2 = 'data:image/png;base64,$png2B64';
+
+      expect(
+        NotebookDocumentCodec.deterministicInlineImageId(dataUri1),
+        isNot(NotebookDocumentCodec.deterministicInlineImageId(dataUri2)),
+      );
+
+      final db = AppDatabase.forTesting(NativeDatabase.memory());
+      final repo = JournalRepository(localStore: LocalJournalStore(db));
+      await repo.saveEntry(
+        userId: 'local-guest',
+        entryDate: DateTime(2026, 12, 4),
+        title: '',
+        mood: 'Calm',
+        contentJson: jsonEncode({
+          'version': 2,
+          'delta': [
+            {'insert': 'Paragraph one trading reflection.\n'},
+            {
+              'insert': {'image': dataUri1}
+            },
+            {'insert': '\nParagraph two continuation.\n'},
+            {
+              'insert': {'image': dataUri2}
+            },
+            {'insert': '\n'},
+          ],
+          'canvasImages': [],
+        }),
+        plainText: 'Paragraph one trading reflection.\nParagraph two continuation.',
+        triggerSync: false,
+      );
+
+      // Verify both inline images hydrated automatically into LocalJournalImages
+      final storedEntry =
+          await repo.getEntryByDate('local-guest', DateTime(2026, 12, 4));
+      expect(storedEntry, isNotNull);
+      final hydratedImages = await repo.getImagesForEntry(storedEntry!.id);
+      expect(hydratedImages.length, 2);
+
+      // Verify Editor renders BOTH paragraphs + BOTH inline WebInlineImageEmbedBuilder images
+      await tester.pumpWidget(
+        ProviderScope(
+          overrides: [
+            journalRepositoryProvider.overrideWithValue(repo),
+          ],
+          child: MaterialApp(
+            theme: AppTheme.lightTheme(),
+            localizationsDelegates: const [
+              FlutterQuillLocalizations.delegate,
+            ],
+            home: const JournalEditorScreen(dateKey: '2026-12-04'),
+          ),
+        ),
+      );
+      await tester.pumpAndSettle(const Duration(milliseconds: 250));
+
+      expect(tester.takeException(), isNull);
+      expect(find.byType(ErrorWidget), findsNothing);
+      expect(find.textContaining('Paragraph one', findRichText: true), findsOneWidget);
+      expect(find.textContaining('Paragraph two', findRichText: true), findsOneWidget);
+      expect(find.byType(Image), findsNWidgets(2));
+
+      // Verify GalleryScreen displays both inline screenshots grouped under Dec 4, 2026
+      await tester.pumpWidget(
+        ProviderScope(
+          overrides: [
+            journalRepositoryProvider.overrideWithValue(repo),
+          ],
+          child: MaterialApp(
+            theme: AppTheme.lightTheme(),
+            home: const GalleryScreen(),
+          ),
+        ),
+      );
+      await tester.pumpAndSettle(const Duration(milliseconds: 250));
+
+      expect(tester.takeException(), isNull);
+      expect(find.text('No screenshots inserted yet'), findsNothing);
+      expect(find.byType(Image), findsNWidgets(2));
 
       await tester.pumpWidget(const SizedBox.shrink());
       await tester.pump(const Duration(milliseconds: 50));

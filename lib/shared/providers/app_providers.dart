@@ -513,6 +513,8 @@ class SyncController extends Notifier<SyncStatusState> {
             final driveService = ref.read(googleDriveServiceProvider);
             final driveState = ref.read(googleDriveBackupProvider);
 
+            await repo.hydrateMissingInlineImages(user.id);
+
             if (runInteractive && !driveState.isConnected) {
               await ref.read(googleDriveBackupProvider.notifier).connectDrive();
             }

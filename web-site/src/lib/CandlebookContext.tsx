@@ -11,6 +11,11 @@ import React, {
 } from 'react';
 import * as drive from '@/lib/googleDriveService';
 import * as localStore from '@/lib/localStore';
+import {
+  decodeNotebookDocument,
+  extractInlineImagesFromOps,
+  parseImageDataUri,
+} from '@/lib/notebookCodec';
 import { computeJournalStats } from '@/lib/stats';
 import * as syncEngine from '@/lib/syncEngine';
 import {
@@ -166,16 +171,26 @@ export function CandlebookProvider({
   }, []);
 
   const loadLocalCollection = useCallback(async (userId: string) => {
-    const [nextEntries, nextTags, nextImages] = await Promise.all([
+    const [rawEntries, nextTags, rawImages] = await Promise.all([
       localStore.getAllEntries(userId),
       localStore.getAllTags(userId),
       localStore.getAllImages(userId),
     ]);
+
+    // Ensure inline rich-text screenshots (e.g. pasted in editor body) are
+    // hydrated into localStore so Gallery and Drive sync always see them.
+    for (const entry of rawEntries) {
+      await syncEngine.hydrateInlineImagesForEntry(userId, entry);
+    }
+    const nextImages = await localStore.getAllImages(userId);
+    const nextEntries = rawEntries;
+
     setEntries(nextEntries);
     setTags(nextTags);
-    setImages(nextImages);
+    setImages(nextImages.length > 0 ? nextImages : rawImages);
 
-    const activeIds = new Set(nextImages.map((im) => im.id));
+    const activeList = nextImages.length > 0 ? nextImages : rawImages;
+    const activeIds = new Set(activeList.map((im) => im.id));
     for (const [id, oldUrl] of objectUrlsRef.current.entries()) {
       if (!activeIds.has(id)) {
         if (oldUrl.startsWith('blob:')) URL.revokeObjectURL(oldUrl);
@@ -184,7 +199,7 @@ export function CandlebookProvider({
     }
 
     const urls: Record<string, string> = {};
-    for (const img of nextImages) {
+    for (const img of activeList) {
       const cached = objectUrlsRef.current.get(img.id);
       if (cached) {
         urls[img.id] = cached;
@@ -383,6 +398,23 @@ export function CandlebookProvider({
         setImageDataUrls((prev) => ({ ...prev, [imageId]: objUrl }));
         return objUrl;
       }
+      // Check inline data URIs in active entries before hitting Google Drive
+      for (const entry of entries) {
+        const decoded = decodeNotebookDocument(entry.contentJson);
+        for (const ii of extractInlineImagesFromOps(decoded.ops)) {
+          if (ii.imageId === imageId && ii.isDataUri) {
+            const parsed = parseImageDataUri(ii.src);
+            if (parsed) {
+              await localStore.saveImageBlob(imageId, parsed.blob);
+              const objUrl = URL.createObjectURL(parsed.blob);
+              objectUrlsRef.current.set(imageId, objUrl);
+              setImageDataUrls((prev) => ({ ...prev, [imageId]: objUrl }));
+              return objUrl;
+            }
+            return ii.src;
+          }
+        }
+      }
       // Fall back to fetching missing binary from Google Drive when signed in
       if (!profileRef.current.isGuest) {
         try {
@@ -404,7 +436,7 @@ export function CandlebookProvider({
       }
       return null;
     },
-    [imageDataUrls]
+    [entries, imageDataUrls]
   );
 
   const persistPreferences = useCallback(async (next: AppPreferencesState) => {

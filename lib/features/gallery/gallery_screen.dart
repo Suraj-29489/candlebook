@@ -29,6 +29,9 @@ class GalleryScreen extends ConsumerWidget {
       for (final ci in decoded.canvasImages) {
         entryByImageId[ci.imageId] = e;
       }
+      for (final ii in NotebookDocumentCodec.extractInlineImages(decoded.deltaOps)) {
+        entryByImageId[ii.imageId] = e;
+      }
     }
 
     // Group images by their associated entry date key (newest first), falling back
@@ -56,6 +59,24 @@ class GalleryScreen extends ConsumerWidget {
                 width: ci.width.round(),
                 height: ci.height.round(),
                 displayWidth: ci.width,
+                uploadStatus: ImageUploadStatus.uploaded,
+                createdAt: e.updatedAt,
+              ),
+            );
+      }
+      for (final ii in NotebookDocumentCodec.extractInlineImages(decoded.deltaOps)) {
+        if (!seenIds.add(ii.imageId)) continue;
+        grouped.putIfAbsent(e.entryDateKey, () => []).add(
+              JournalImageRecord(
+                id: ii.imageId,
+                userId: e.userId,
+                entryId: e.id,
+                storagePath: '${e.userId}/${e.id}/${ii.imageId}.${ii.extension}',
+                localBytes: ii.bytes,
+                originalFilename: 'inline_chart.${ii.extension}',
+                width: 0,
+                height: 0,
+                displayWidth: 420.0,
                 uploadStatus: ImageUploadStatus.uploaded,
                 createdAt: e.updatedAt,
               ),
@@ -155,23 +176,31 @@ class GalleryScreen extends ConsumerWidget {
                                           vertical: 4),
                                       child: Row(
                                         children: [
-                                          Text(
-                                            JournalDateUtils.formatReadableDate(
-                                                date),
-                                            style: AppTheme.serifStyle(
-                                              fontSize: 18,
-                                              fontWeight: FontWeight.w700,
-                                            ),
-                                          ),
-                                          const SizedBox(width: 8),
                                           Expanded(
-                                            child: Text(
-                                              '• $subtitle',
-                                              overflow: TextOverflow.ellipsis,
-                                              style: AppTheme.sansStyle(
-                                                fontSize: 13,
-                                                color: AppColors.mutedInk,
+                                            child: Text.rich(
+                                              TextSpan(
+                                                children: [
+                                                  TextSpan(
+                                                    text: JournalDateUtils
+                                                        .formatReadableDate(
+                                                            date),
+                                                    style: AppTheme.serifStyle(
+                                                      fontSize: 18,
+                                                      fontWeight:
+                                                          FontWeight.w700,
+                                                    ),
+                                                  ),
+                                                  TextSpan(
+                                                    text: '  • $subtitle',
+                                                    style: AppTheme.sansStyle(
+                                                      fontSize: 13,
+                                                      color: AppColors.mutedInk,
+                                                    ),
+                                                  ),
+                                                ],
                                               ),
+                                              maxLines: 1,
+                                              overflow: TextOverflow.ellipsis,
                                             ),
                                           ),
                                         ],

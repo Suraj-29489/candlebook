@@ -71,6 +71,7 @@ export function RuledJournalEditor({ dateKey }: { dateKey: string }) {
     preferences,
     isReady,
     imageDataUrls,
+    loadImageUrl,
     saveEntry,
     deleteEntry,
     resolveConflict,
@@ -140,6 +141,27 @@ export function RuledJournalEditor({ dateKey }: { dateKey: string }) {
     ro.observe(el);
     return () => ro.disconnect();
   }, []);
+
+  useEffect(() => {
+    const host = quillHostRef.current;
+    if (!host) return;
+    const imgs = host.querySelectorAll<HTMLImageElement>('img[src^="candlebook://image/"]');
+    imgs.forEach((imgEl) => {
+      const rawSrc = imgEl.getAttribute('src') || '';
+      const imgId = rawSrc.replace('candlebook://image/', '').trim();
+      if (!imgId) return;
+      const resolved = imageDataUrls[imgId];
+      if (resolved) {
+        imgEl.setAttribute('src', resolved);
+      } else {
+        void loadImageUrl(imgId).then((url) => {
+          if (url && imgEl.isConnected) {
+            imgEl.setAttribute('src', url);
+          }
+        });
+      }
+    });
+  }, [opsState, imageDataUrls, loadImageUrl]);
 
   // Initialize Quill browser editor once
   useEffect(() => {

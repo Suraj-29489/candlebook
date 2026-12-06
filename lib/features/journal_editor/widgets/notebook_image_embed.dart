@@ -5,6 +5,7 @@ import 'package:flutter_quill/flutter_quill.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:candlebook/core/theme/app_colors.dart';
 import 'package:candlebook/core/theme/app_theme.dart';
+import 'package:candlebook/features/journal_editor/models/notebook_document_codec.dart';
 import 'package:candlebook/shared/models/journal_image_model.dart';
 import 'package:candlebook/shared/providers/app_providers.dart';
 
@@ -433,6 +434,291 @@ class _SizeChip extends StatelessWidget {
             fontWeight: FontWeight.w700,
             color: AppColors.deepBrown,
           ),
+        ),
+      ),
+    );
+  }
+}
+
+/// Renders standard Quill inline image embeds (`{"insert": {"image": ...}}`)
+/// synced from the Website rich-text editor (`data:image/...;base64,...`,
+/// `candlebook://image/<id>`, or remote URLs) inline inside `QuillEditor`.
+class WebInlineImageEmbedBuilder extends EmbedBuilder {
+  WebInlineImageEmbedBuilder({required this.onDelete});
+
+  final Future<void> Function(int offset, String? imageId) onDelete;
+
+  @override
+  String get key => BlockEmbed.imageType;
+
+  @override
+  bool get expanded => false;
+
+  @override
+  Widget build(BuildContext context, EmbedContext embedContext) {
+    final raw = embedContext.node.value.data?.toString() ?? '';
+    if (raw.trim().isEmpty) {
+      return const SizedBox.shrink();
+    }
+    return _WebInlineImageCard(
+      rawSource: raw.trim(),
+      readOnly: embedContext.readOnly,
+      onDelete: (imgId) => onDelete(embedContext.node.offset, imgId),
+    );
+  }
+}
+
+class _WebInlineImageCard extends ConsumerStatefulWidget {
+  const _WebInlineImageCard({
+    required this.rawSource,
+    required this.readOnly,
+    required this.onDelete,
+  });
+
+  final String rawSource;
+  final bool readOnly;
+  final Future<void> Function(String? imageId) onDelete;
+
+  @override
+  ConsumerState<_WebInlineImageCard> createState() =>
+      _WebInlineImageCardState();
+}
+
+class _WebInlineImageCardState extends ConsumerState<_WebInlineImageCard> {
+  Uint8List? _bytes;
+  String? _imageId;
+  bool _loading = true;
+  bool _showControls = false;
+
+  @override
+  void initState() {
+    super.initState();
+    _resolve();
+  }
+
+  @override
+  void didUpdateWidget(covariant _WebInlineImageCard oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.rawSource != widget.rawSource) {
+      _resolve();
+    }
+  }
+
+  Future<void> _resolve() async {
+    final src = widget.rawSource;
+    if (src.startsWith('data:image/')) {
+      final decoded = NotebookDocumentCodec.tryDecodeDataImageUri(src);
+      final id = NotebookDocumentCodec.deterministicInlineImageId(src);
+      if (!mounted) return;
+      setState(() {
+        _imageId = id;
+        _bytes = decoded?.bytes;
+        _loading = false;
+      });
+      return;
+    }
+
+    String? imgId;
+    if (src.startsWith('candlebook://image/')) {
+      imgId = src.substring('candlebook://image/'.length).trim();
+    } else if (src.startsWith('{')) {
+      try {
+        final decoded = jsonDecode(src);
+        if (decoded is Map) {
+          imgId = (decoded['imageId'] as String?)?.trim();
+        }
+      } catch (_) {}
+    }
+
+    if (imgId != null && imgId.isNotEmpty) {
+      setState(() {
+        _imageId = imgId;
+        _loading = true;
+      });
+      final repo = ref.read(journalRepositoryProvider);
+      final rec = await repo.getImageById(imgId);
+      Uint8List? resolved;
+      if (rec != null) {
+        resolved = await repo.resolveImageBytes(rec);
+      } else {
+        resolved = await repo.onResolveRemoteImage?.call(imgId);
+      }
+      if (!mounted) return;
+      setState(() {
+        _bytes = resolved;
+        _loading = false;
+      });
+      return;
+    }
+
+    if (!mounted) return;
+    setState(() {
+      _imageId = null;
+      _bytes = null;
+      _loading = false;
+    });
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final maxAvailWidth =
+        (MediaQuery.sizeOf(context).width - 84).clamp(180.0, 520.0);
+    final isNetworkUrl = widget.rawSource.startsWith('http://') ||
+        widget.rawSource.startsWith('https://');
+
+    return Padding(
+      padding: const EdgeInsets.symmetric(vertical: 10),
+      child: Align(
+        alignment: Alignment.centerLeft,
+        child: SizedBox(
+          width: maxAvailWidth,
+          child: GestureDetector(
+            onLongPress: widget.readOnly
+                ? null
+                : () => setState(() => _showControls = !_showControls),
+            child: Container(
+              decoration: BoxDecoration(
+                color: AppColors.notebookWhite,
+                borderRadius: BorderRadius.circular(12),
+                border: Border.all(
+                  color: _showControls
+                      ? AppColors.deepBrown
+                      : AppColors.subtleBorder,
+                  width: _showControls ? 1.5 : 1.0,
+                ),
+                boxShadow: const [
+                  BoxShadow(
+                    color: AppColors.parchmentShadow,
+                    blurRadius: 10,
+                    offset: Offset(0, 4),
+                  ),
+                ],
+              ),
+              padding: const EdgeInsets.all(6),
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.stretch,
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  ClipRRect(
+                    borderRadius: BorderRadius.circular(8),
+                    child: _loading
+                        ? AspectRatio(
+                            aspectRatio: 16 / 9,
+                            child: Container(
+                              color: AppColors.warmCream,
+                              alignment: Alignment.center,
+                              child: const CircularProgressIndicator(
+                                strokeWidth: 2,
+                                color: AppColors.deepBrown,
+                              ),
+                            ),
+                          )
+                        : _bytes != null
+                            ? GestureDetector(
+                                onTap: () {
+                                  final bytes = _bytes;
+                                  if (bytes == null) return;
+                                  showDialog<void>(
+                                    context: context,
+                                    builder: (ctx) => Dialog.fullscreen(
+                                      backgroundColor: AppColors.darkEspresso
+                                          .withValues(alpha: 0.94),
+                                      child: Stack(
+                                        children: [
+                                          Center(
+                                            child: InteractiveViewer(
+                                              maxScale: 5.0,
+                                              child: Image.memory(
+                                                bytes,
+                                                fit: BoxFit.contain,
+                                              ),
+                                            ),
+                                          ),
+                                          Positioned(
+                                            top: 16,
+                                            right: 16,
+                                            child: IconButton.filled(
+                                              onPressed: () =>
+                                                  Navigator.of(ctx).pop(),
+                                              icon: const Icon(
+                                                  Icons.close_rounded),
+                                            ),
+                                          ),
+                                        ],
+                                      ),
+                                    ),
+                                  );
+                                },
+                                child: Image.memory(
+                                  _bytes!,
+                                  cacheWidth: 900,
+                                  fit: BoxFit.contain,
+                                  gaplessPlayback: true,
+                                ),
+                              )
+                            : isNetworkUrl
+                                ? Image.network(
+                                    widget.rawSource,
+                                    fit: BoxFit.contain,
+                                    errorBuilder: (_, _, _) =>
+                                        _brokenPlaceholder(),
+                                  )
+                                : _brokenPlaceholder(),
+                  ),
+                  if (!widget.readOnly && _showControls) ...[
+                    const SizedBox(height: 6),
+                    Row(
+                      mainAxisAlignment: MainAxisAlignment.end,
+                      children: [
+                        TextButton.icon(
+                          onPressed: () => widget.onDelete(_imageId),
+                          style: TextButton.styleFrom(
+                            foregroundColor: AppColors.terracottaAlert,
+                          ),
+                          icon: const Icon(Icons.delete_outline_rounded,
+                              size: 16),
+                          label: const Text('Remove'),
+                        ),
+                      ],
+                    ),
+                  ],
+                ],
+              ),
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+
+  Widget _brokenPlaceholder() {
+    return AspectRatio(
+      aspectRatio: 16 / 9,
+      child: Container(
+        color: AppColors.warmCream,
+        padding: const EdgeInsets.all(14),
+        child: Column(
+          mainAxisAlignment: MainAxisAlignment.center,
+          children: [
+            const Icon(
+              Icons.broken_image_outlined,
+              color: AppColors.mutedInk,
+              size: 26,
+            ),
+            const SizedBox(height: 6),
+            Text(
+              'Image unavailable offline',
+              style: AppTheme.sansStyle(
+                fontSize: 12,
+                color: AppColors.mutedInk,
+              ),
+            ),
+            const SizedBox(height: 4),
+            TextButton(
+              onPressed: _resolve,
+              child: const Text('Reload'),
+            ),
+          ],
         ),
       ),
     );

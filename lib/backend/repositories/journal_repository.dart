@@ -121,8 +121,65 @@ class JournalRepository {
   Future<List<JournalTag>> getAllTags(String userId) =>
       _local.getAllTags(userId);
 
-  Future<JournalEntry> upsertRestoredEntry(JournalEntry entry) =>
-      _local.upsertEntry(entry);
+Future<JournalEntry> upsertRestoredEntry(JournalEntry entry) async {
+    final saved = await _local.upsertEntry(entry);
+    await hydrateInlineImagesForEntry(saved);
+    return saved;
+  }
+
+  /// Extracts inline rich-text image embeds (`data:image/...` or
+  /// `candlebook://image/...`) into `LocalJournalImages` so Gallery and Google
+  /// Drive backup/sync track them identically to cropped canvas screenshots.
+  Future<void> hydrateInlineImagesForEntry(JournalEntry entry) async {
+    if (entry.isDeleted) return;
+    final decoded = NotebookDocumentCodec.decode(entry.contentJson);
+    final inlineImages = NotebookDocumentCodec.extractInlineImages(
+      decoded.deltaOps,
+    );
+    if (inlineImages.isEmpty) return;
+
+    final isOffline = entry.userId == 'local-guest';
+    for (final im in inlineImages) {
+      if (im.bytes == null || im.bytes!.isEmpty) continue;
+      final existing = await _local.getImageById(im.imageId);
+      if (existing != null &&
+          existing.deletedAt == null &&
+          existing.localBytes != null &&
+          existing.localBytes!.isNotEmpty) {
+        if (existing.entryId != entry.id || existing.userId != entry.userId) {
+          await _local.upsertImage(
+            existing.copyWith(userId: entry.userId, entryId: entry.id),
+          );
+        }
+        continue;
+      }
+
+      await _local.upsertImage(
+        JournalImageRecord(
+          id: im.imageId,
+          userId: entry.userId,
+          entryId: entry.id,
+          storagePath: '${entry.userId}/${entry.id}/${im.imageId}.${im.extension}',
+          localBytes: im.bytes,
+          originalFilename: 'inline_chart.${im.extension}',
+          width: existing?.width ?? 0,
+          height: existing?.height ?? 0,
+          displayWidth: existing?.displayWidth ?? 420.0,
+          uploadStatus: isOffline
+              ? ImageUploadStatus.uploaded
+              : ImageUploadStatus.pendingUpload,
+          createdAt: existing?.createdAt ?? entry.createdAt,
+        ),
+      );
+    }
+  }
+
+  Future<void> hydrateMissingInlineImages(String userId) async {
+    final entries = await _local.getAllEntries(userId);
+    for (final e in entries) {
+      await hydrateInlineImagesForEntry(e);
+    }
+  }
 
   Future<void> upsertRestoredImage(JournalImageRecord image) =>
       _local.upsertImage(image);
@@ -184,6 +241,7 @@ class JournalRepository {
     );
 
     final saved = await _local.upsertEntry(nextEntry);
+    await hydrateInlineImagesForEntry(saved);
     if (triggerSync && canSyncSupabase && !saved.hasConflict) {
       unawaited(syncAll(userId));
     }

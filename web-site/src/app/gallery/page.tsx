@@ -8,20 +8,27 @@ import { NotebookPageCard } from '@/components/PaperCanvas';
 import { useCandlebook } from '@/lib/CandlebookContext';
 import { APP_CONSTANTS } from '@/lib/constants';
 import { formatShortDate, fromDateKey } from '@/lib/dateUtils';
-import { decodeNotebookDocument } from '@/lib/notebookCodec';
+import { decodeNotebookDocument, extractInlineImagesFromOps } from '@/lib/notebookCodec';
 import { JournalEntry, JournalImageRecord } from '@/types/journal';
 
 export default function GalleryPage() {
   const { entries, images, imageDataUrls, loadImageUrl, isReady } =
     useCandlebook();
 
-  const groupedByDate = useMemo(() => {
+  const { groupedByDate, inlineSrcById } = useMemo(() => {
     const entryById = new Map(entries.map((e) => [e.id, e]));
     const entryByImageId = new Map<string, JournalEntry>();
+    const inlineUrls: Record<string, string> = {};
     for (const e of entries) {
       const decoded = decodeNotebookDocument(e.contentJson);
       for (const ci of decoded.canvasImages) {
         entryByImageId.set(ci.imageId, e);
+      }
+      for (const ii of extractInlineImagesFromOps(decoded.ops)) {
+        entryByImageId.set(ii.imageId, e);
+        if (ii.isDataUri) {
+          inlineUrls[ii.imageId] = ii.src;
+        }
       }
     }
 
@@ -52,8 +59,8 @@ export default function GalleryPage() {
       }
     }
 
-    // Fallback: surface canvasImages referenced on synced entries even if the
-    // image metadata row hasn't finished hydrating locally.
+    // Fallback: surface BOTH canvasImages AND inline document images referenced
+    // inside entry contentJson even if metadata records haven't hydrated yet.
     for (const e of entries) {
       const decoded = decodeNotebookDocument(e.contentJson);
       for (const ci of decoded.canvasImages) {
@@ -83,11 +90,41 @@ export default function GalleryPage() {
           });
         }
       }
+      for (const ii of extractInlineImagesFromOps(decoded.ops)) {
+        if (seenIds.has(ii.imageId)) continue;
+        seenIds.add(ii.imageId);
+        const fallbackImg: JournalImageRecord = {
+          id: ii.imageId,
+          userId: e.userId,
+          entryId: e.id,
+          storagePath: `${e.userId}/${e.id}/${ii.imageId}.${ii.extension}`,
+          originalFilename: `inline_chart.${ii.extension}`,
+          width: null,
+          height: null,
+          displayWidth: 420,
+          createdAt: e.updatedAt,
+          deletedAt: null,
+          syncStatus: 'synced',
+        };
+        const existing = groups.get(e.entryDateKey);
+        if (existing) {
+          existing.items.push(fallbackImg);
+        } else {
+          groups.set(e.entryDateKey, {
+            dateKey: e.entryDateKey,
+            title: e.title.trim() || APP_CONSTANTS.journalPageTitle,
+            items: [fallbackImg],
+          });
+        }
+      }
     }
 
-    return Array.from(groups.values()).sort((a, b) =>
-      b.dateKey.localeCompare(a.dateKey)
-    );
+    return {
+      groupedByDate: Array.from(groups.values()).sort((a, b) =>
+        b.dateKey.localeCompare(a.dateKey)
+      ),
+      inlineSrcById: inlineUrls,
+    };
   }, [entries, images]);
 
   useEffect(() => {
@@ -149,7 +186,7 @@ export default function GalleryPage() {
 
                 <div className="grid grid-cols-2 gap-3.5 sm:grid-cols-3 lg:grid-cols-4">
                   {group.items.map((img) => {
-                    const url = imageDataUrls[img.id];
+                    const url = imageDataUrls[img.id] || inlineSrcById[img.id];
                     return (
                       <Link
                         key={img.id}

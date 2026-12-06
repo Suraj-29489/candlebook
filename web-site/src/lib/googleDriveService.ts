@@ -2,6 +2,7 @@ import * as localStore from '@/lib/localStore';
 import {
   decodeNotebookDocument,
   encodeNotebookDocument,
+  extractInlineImagesFromOps,
 } from '@/lib/notebookCodec';
 import {
   AppPreferencesState,
@@ -706,7 +707,7 @@ function parseRemoteEntryPayload(
     }
   }
 
-  // Fallback: discover any canvasImages referenced inside contentJson
+  // Fallback: discover any canvasImages OR inline document images referenced inside contentJson
   const seenImgIds = new Set(parsedImages.map((im) => im.id));
   const decodedDoc = decodeNotebookDocument(contentJson);
   for (const ci of decodedDoc.canvasImages) {
@@ -721,6 +722,24 @@ function parseRemoteEntryPayload(
         width: Math.round(ci.width),
         height: Math.round(ci.height),
         displayWidth: ci.width,
+        createdAt: String(entryObj.createdAt ?? now),
+        deletedAt: null,
+        syncStatus: 'synced',
+      });
+    }
+  }
+  for (const ii of extractInlineImagesFromOps(decodedDoc.ops)) {
+    if (!seenImgIds.has(ii.imageId)) {
+      seenImgIds.add(ii.imageId);
+      parsedImages.push({
+        id: ii.imageId,
+        userId: targetUserId,
+        entryId,
+        storagePath: `${targetUserId}/${entryId}/${ii.imageId}.${ii.extension}`,
+        originalFilename: `inline_chart.${ii.extension}`,
+        width: null,
+        height: null,
+        displayWidth: 420,
         createdAt: String(entryObj.createdAt ?? now),
         deletedAt: null,
         syncStatus: 'synced',
@@ -1368,7 +1387,13 @@ export async function restoreFromGoogleDrive(
     });
     if (localOwner) {
       const decodedOwner = decodeNotebookDocument(localOwner.contentJson);
-      if (!decodedOwner.canvasImages.some((c) => c.imageId === imgMeta.id)) {
+      const inlineIds = new Set(
+        extractInlineImagesFromOps(decodedOwner.ops).map((ii) => ii.imageId)
+      );
+      if (
+        !inlineIds.has(imgMeta.id) &&
+        !decodedOwner.canvasImages.some((c) => c.imageId === imgMeta.id)
+      ) {
         const ratio =
           imgMeta.width && imgMeta.height && imgMeta.height > 0
             ? imgMeta.width / imgMeta.height

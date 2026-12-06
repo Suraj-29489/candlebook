@@ -6,7 +6,9 @@ import * as localStore from '@/lib/localStore';
 import {
   decodeNotebookDocument,
   encodeNotebookDocument,
+  extractInlineImagesFromOps,
   mergeNotebookDocuments,
+  parseImageDataUri,
 } from '@/lib/notebookCodec';
 import {
   AppPreferencesState,
@@ -20,6 +22,91 @@ import {
 
 function isOfflineAccount(userId: string): boolean {
   return !userId || userId === APP_CONSTANTS.guestUserId;
+}
+
+async function measureBlobDimensions(
+  blob: Blob
+): Promise<{ width: number; height: number } | null> {
+  if (typeof window === 'undefined' || typeof Image === 'undefined') {
+    return null;
+  }
+  const url = URL.createObjectURL(blob);
+  try {
+    return await new Promise<{ width: number; height: number } | null>(
+      (resolve) => {
+        const img = new Image();
+        img.onload = () =>
+          resolve({
+            width: img.naturalWidth || 0,
+            height: img.naturalHeight || 0,
+          });
+        img.onerror = () => resolve(null);
+        img.src = url;
+      }
+    );
+  } finally {
+    URL.revokeObjectURL(url);
+  }
+}
+
+/**
+ * Ensures any inline document images (`{"insert":{"image":"data:image/..."}}`)
+ * embedded inside an entry's Quill Delta are extracted into IndexedDB
+ * (`images` + `image_blobs`) so they appear in Chart Gallery and sync as binary
+ * files to Google Drive (`Candlebook/<YYYY>/<YYYY-MM>/<YYYY-MM-DD>/images/`).
+ */
+export async function hydrateInlineImagesForEntry(
+  userId: string,
+  entry: JournalEntry
+): Promise<JournalImageRecord[]> {
+  const decoded = decodeNotebookDocument(entry.contentJson);
+  const inlineImages = extractInlineImagesFromOps(decoded.ops);
+  if (inlineImages.length === 0) return [];
+
+  const offline = isOfflineAccount(userId);
+  const hydrated: JournalImageRecord[] = [];
+
+  for (const inline of inlineImages) {
+    const existingRec = await localStore.getImageById(inline.imageId);
+    const existingBlob = await localStore.getImageBlob(inline.imageId);
+    if (existingRec && !existingRec.deletedAt && existingBlob) {
+      if (existingRec.entryId !== entry.id || existingRec.userId !== userId) {
+        const updated = await localStore.upsertImageRecord({
+          ...existingRec,
+          userId,
+          entryId: entry.id,
+        });
+        hydrated.push(updated);
+      } else {
+        hydrated.push(existingRec);
+      }
+      continue;
+    }
+
+    if (!inline.isDataUri) continue;
+    const parsed = parseImageDataUri(inline.src);
+    if (!parsed) continue;
+
+    await localStore.saveImageBlob(inline.imageId, parsed.blob);
+    const dims = await measureBlobDimensions(parsed.blob);
+    const rec: JournalImageRecord = {
+      id: inline.imageId,
+      userId,
+      entryId: entry.id,
+      storagePath: `${userId}/${entry.id}/${inline.imageId}.${parsed.extension}`,
+      originalFilename: `inline_chart.${parsed.extension}`,
+      width: dims?.width ?? existingRec?.width ?? null,
+      height: dims?.height ?? existingRec?.height ?? null,
+      displayWidth: existingRec?.displayWidth ?? 420,
+      createdAt: existingRec?.createdAt ?? entry.createdAt,
+      deletedAt: null,
+      syncStatus: offline ? 'synced' : 'pendingUpsert',
+    };
+    await localStore.upsertImageRecord(rec);
+    hydrated.push(rec);
+  }
+
+  return hydrated;
 }
 
 export async function saveJournalEntry(opts: {
@@ -64,7 +151,9 @@ export async function saveJournalEntry(opts: {
     deletedAt: null,
   };
 
-  return localStore.upsertEntry(nextEntry);
+  const saved = await localStore.upsertEntry(nextEntry);
+  await hydrateInlineImagesForEntry(opts.userId, saved);
+  return saved;
 }
 
 export async function deleteJournalEntry(entry: JournalEntry): Promise<void> {
@@ -314,6 +403,29 @@ export async function syncAllWithGoogleDrive(
     const preEntries = await localStore.getAllEntriesIncludingDeleted(userId);
     const entryByIdPre = new Map(preEntries.map((e) => [e.id, e]));
 
+    // Auto-migrate any inline document images (e.g. pasted screenshots in 2026-12-04)
+    // into IndexedDB & mark missing Drive binary uploads as pendingUpsert.
+    const entriesNeedingImageMetadataPush = new Set<string>();
+    for (const e of preEntries) {
+      if (e.deletedAt) continue;
+      const hydratedInline = await hydrateInlineImagesForEntry(userId, e);
+      for (const im of hydratedInline) {
+        if (deletedImageIds.has(im.id)) continue;
+        const hasRemoteFile = Boolean(
+          drive.resolveDriveImageFileId(remoteState.imageFilesByName, im.id)
+        );
+        if (!hasRemoteFile) {
+          entriesNeedingImageMetadataPush.add(e.id);
+          if (im.syncStatus !== 'pendingUpsert') {
+            await localStore.upsertImageRecord({
+              ...im,
+              syncStatus: 'pendingUpsert',
+            });
+          }
+        }
+      }
+    }
+
     // 3. Upload pending images to Drive date-wise folder & prune deleted images
     const entryDateByCanvasImageId = new Map<string, string>();
     for (const e of preEntries) {
@@ -321,6 +433,9 @@ export async function syncAllWithGoogleDrive(
       const decoded = decodeNotebookDocument(e.contentJson);
       for (const ci of decoded.canvasImages) {
         entryDateByCanvasImageId.set(ci.imageId, e.entryDateKey);
+      }
+      for (const ii of extractInlineImagesFromOps(decoded.ops)) {
+        entryDateByCanvasImageId.set(ii.imageId, e.entryDateKey);
       }
     }
 
@@ -372,9 +487,13 @@ export async function syncAllWithGoogleDrive(
         continue;
       }
 
-      if (localEntry.syncStatus === 'pendingUpsert') {
+      if (
+        localEntry.syncStatus === 'pendingUpsert' ||
+        entriesNeedingImageMetadataPush.has(localEntry.id)
+      ) {
         const remoteMatch = remoteByDate.get(localEntry.entryDateKey);
         if (
+          localEntry.syncStatus === 'pendingUpsert' &&
           remoteMatch &&
           localEntry.baseUpdatedAt &&
           remoteMatch.updatedAt > localEntry.baseUpdatedAt &&
@@ -412,6 +531,15 @@ export async function syncAllWithGoogleDrive(
               }
             }
           }
+          for (const ii of extractInlineImagesFromOps(decodedLocal.ops)) {
+            if (!seenImgIds.has(ii.imageId)) {
+              const found = await localStore.getImageById(ii.imageId);
+              if (found && !found.deletedAt) {
+                imagesForEntry.push(found);
+                seenImgIds.add(found.id);
+              }
+            }
+          }
           await drive.pushEntryToDrive(
             token,
             localEntry,
@@ -440,6 +568,7 @@ export async function syncAllWithGoogleDrive(
       const localMatch = localByDate.get(remoteEntry.entryDateKey);
       if (!localMatch) {
         await localStore.upsertEntry(remoteEntry);
+        await hydrateInlineImagesForEntry(userId, remoteEntry);
         pulledEntries += 1;
       } else if (localMatch.syncStatus === 'synced') {
         const localDecoded = decodeNotebookDocument(localMatch.contentJson);
@@ -469,6 +598,10 @@ export async function syncAllWithGoogleDrive(
               mergedCanvas.length !== remoteDecoded.canvasImages.length
                 ? encodeNotebookDocument(remoteDecoded.ops, mergedCanvas)
                 : remoteEntry.contentJson,
+          });
+          await hydrateInlineImagesForEntry(userId, {
+            ...remoteEntry,
+            id: localMatch.id,
           });
           pulledEntries += 1;
         } else if (remoteHasExtraImages) {
@@ -561,10 +694,16 @@ export async function syncAllWithGoogleDrive(
         syncStatus: 'synced',
       });
 
-      // Heal missing canvasImages attachment if the image exists for that date
+      // Heal missing canvasImages attachment only if NOT already inline in delta
       if (localOwner) {
         const decodedOwner = decodeNotebookDocument(localOwner.contentJson);
-        if (!decodedOwner.canvasImages.some((c) => c.imageId === ri.id)) {
+        const inlineIds = new Set(
+          extractInlineImagesFromOps(decodedOwner.ops).map((ii) => ii.imageId)
+        );
+        if (
+          !inlineIds.has(ri.id) &&
+          !decodedOwner.canvasImages.some((c) => c.imageId === ri.id)
+        ) {
           const ratio =
             ri.width && ri.height && ri.height > 0
               ? ri.width / ri.height

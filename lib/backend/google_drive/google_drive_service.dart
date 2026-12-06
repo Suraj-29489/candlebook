@@ -65,6 +65,7 @@ class GoogleDriveService {
       interactive: interactiveAuthIfNeeded,
     );
 
+    await repo.hydrateMissingInlineImages(userId);
     final allTags = await repo.getAllTags(userId);
     final tagById = {for (final t in allTags) t.id: t};
     final activeEntries =
@@ -120,6 +121,32 @@ class GoogleDriveService {
           final byId = await repo.getImageById(ci.imageId);
           if (byId != null && byId.deletedAt == null) {
             entryImages.add(byId);
+          }
+        }
+      }
+      for (final ii in NotebookDocumentCodec.extractInlineImages(
+        decodedEntry.deltaOps,
+      )) {
+        if (seenImgIds.add(ii.imageId)) {
+          final byId = await repo.getImageById(ii.imageId);
+          if (byId != null && byId.deletedAt == null) {
+            entryImages.add(byId);
+          } else if (ii.bytes != null && ii.bytes!.isNotEmpty) {
+            entryImages.add(
+              JournalImageRecord(
+                id: ii.imageId,
+                userId: userId,
+                entryId: entry.id,
+                storagePath: '$userId/${entry.id}/${ii.imageId}.${ii.extension}',
+                localBytes: ii.bytes,
+                originalFilename: 'inline_chart.${ii.extension}',
+                width: 0,
+                height: 0,
+                displayWidth: 420.0,
+                uploadStatus: ImageUploadStatus.pendingUpload,
+                createdAt: entry.createdAt,
+              ),
+            );
           }
         }
       }
@@ -474,10 +501,20 @@ class GoogleDriveService {
         final localDoc = NotebookDocumentCodec.decode(existing.contentJson);
         final remoteDoc = NotebookDocumentCodec.decode(parsed.contentJson);
         final localImageIds = localDoc.canvasImages.map((e) => e.imageId).toSet();
+        final inlineIds = {
+          ...NotebookDocumentCodec.extractInlineImages(localDoc.deltaOps)
+              .map((e) => e.imageId),
+          ...NotebookDocumentCodec.extractInlineImages(remoteDoc.deltaOps)
+              .map((e) => e.imageId),
+        };
         final extraFromRemote = remoteDoc.canvasImages
             .where((c) => !localImageIds.contains(c.imageId) && !deletedImageIds.contains(c.imageId))
             .toList();
-        final knownIds = {...localImageIds, ...extraFromRemote.map((c) => c.imageId)};
+        final knownIds = {
+          ...localImageIds,
+          ...inlineIds,
+          ...extraFromRemote.map((c) => c.imageId),
+        };
         final extraFromFolder = _buildFallbackCanvasItems(
           restoredImages: restoredImageItems,
           existingImages: [...localDoc.canvasImages, ...extraFromRemote],
@@ -564,7 +601,11 @@ class GoogleDriveService {
       }
 
       final remoteDoc = NotebookDocumentCodec.decode(parsed.contentJson);
-      final knownIds = remoteDoc.canvasImages.map((c) => c.imageId).toSet();
+      final knownIds = {
+        ...remoteDoc.canvasImages.map((c) => c.imageId),
+        ...NotebookDocumentCodec.extractInlineImages(remoteDoc.deltaOps)
+            .map((e) => e.imageId),
+      };
       final extraFromFolder = _buildFallbackCanvasItems(
         restoredImages: restoredImageItems,
         existingImages: remoteDoc.canvasImages,

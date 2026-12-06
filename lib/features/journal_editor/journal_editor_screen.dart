@@ -716,6 +716,18 @@ class _JournalEditorScreenState extends ConsumerState<JournalEditorScreen> {
     await ref.read(journalRepositoryProvider).deleteImage(payload.imageId);
   }
 
+  Future<void> _deleteWebInlineImage(int offset, String? imageId) async {
+    _quillController.replaceText(
+      offset,
+      1,
+      '',
+      TextSelection.collapsed(offset: offset),
+    );
+    if (imageId != null && imageId.isNotEmpty) {
+      await ref.read(journalRepositoryProvider).deleteImage(imageId);
+    }
+  }
+
   // --------------------------------------------------------------------------
   // Sections, Headings, Dividers, Highlights, Tags
   // --------------------------------------------------------------------------
@@ -1754,6 +1766,10 @@ class _JournalEditorScreenState extends ConsumerState<JournalEditorScreen> {
                                                             unknownEmbedBuilder:
                                                                 const _UnknownNotebookEmbedBuilder(),
                                                             embedBuilders: [
+                                                              WebInlineImageEmbedBuilder(
+                                                                onDelete:
+                                                                    _deleteWebInlineImage,
+                                                              ),
                                                               NotebookImageEmbedBuilder(
                                                                 onResize:
                                                                     _resizeLegacyInlineImage,

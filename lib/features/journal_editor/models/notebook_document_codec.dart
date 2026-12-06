@@ -1,5 +1,24 @@
 import 'dart:convert';
+import 'dart:typed_data';
 import 'package:candlebook/features/journal_editor/models/canvas_image_item.dart';
+
+class InlineDocumentImageMeta {
+  const InlineDocumentImageMeta({
+    required this.imageId,
+    required this.rawSource,
+    required this.mimeType,
+    required this.extension,
+    required this.isDataUri,
+    this.bytes,
+  });
+
+  final String imageId;
+  final String rawSource;
+  final String mimeType;
+  final String extension;
+  final bool isDataUri;
+  final Uint8List? bytes;
+}
 
 class DecodedNotebookDocument {
   const DecodedNotebookDocument({
@@ -365,6 +384,143 @@ class NotebookDocumentCodec {
     }
 
     return null;
+  }
+
+  /// Computes the exact same deterministic cross-platform ID as Website's
+  /// `deterministicInlineImageId` for inline `data:image/...` embeds.
+  static String deterministicInlineImageId(String rawSrc) {
+    final commaIdx = rawSrc.indexOf(',');
+    final payload = commaIdx >= 0 ? rawSrc.substring(commaIdx + 1) : rawSrc;
+    final normalized = payload.replaceAll(RegExp(r'\s+'), '');
+
+    var h1 = 0x811c9dc5;
+    var h2 = 0x9e3779b9;
+    final len = normalized.length;
+    for (var i = 0; i < len; i++) {
+      final c = normalized.codeUnitAt(i) & 0xff;
+      h1 = ((h1 ^ c) * 0x01000193) & 0xffffffff;
+      final rev = normalized.codeUnitAt(len - 1 - i) & 0xff;
+      h2 = ((h2 ^ rev) * 0x01000193) & 0xffffffff;
+    }
+    final p1 = h1.toRadixString(16).padLeft(8, '0');
+    final p2 = h2.toRadixString(16).padLeft(8, '0');
+    final pLen = len.toRadixString(16).padLeft(6, '0');
+    return 'inline-$p1$p2$pLen';
+  }
+
+  static ({Uint8List bytes, String mimeType, String extension})?
+      tryDecodeDataImageUri(String dataUri) {
+    final match = RegExp(
+      r'^data:image/([a-zA-Z0-9.+-]+)(?:;[^,]*)?;base64,([\s\S]+)$',
+      caseSensitive: false,
+    ).firstMatch(dataUri.trim());
+    if (match == null) return null;
+    final subtype = match.group(1)!.toLowerCase();
+    final b64 = match.group(2)!.replaceAll(RegExp(r'\s+'), '');
+    try {
+      final bytes = base64Decode(b64);
+      if (bytes.isEmpty) return null;
+      final mimeType = subtype == 'webp'
+          ? 'image/webp'
+          : (subtype == 'jpeg' || subtype == 'jpg'
+              ? 'image/jpeg'
+              : 'image/png');
+      final extension = subtype == 'webp'
+          ? 'webp'
+          : (subtype == 'jpeg' || subtype == 'jpg' ? 'jpg' : 'png');
+      return (bytes: bytes, mimeType: mimeType, extension: extension);
+    } catch (_) {
+      return null;
+    }
+  }
+
+  /// Extracts all inline rich-text image embeds (`{"insert": {"image": ...}}`
+  /// and `{"insert": {"candlebook_image": ...}}`) in document order.
+  static List<InlineDocumentImageMeta> extractInlineImages(
+    List<dynamic> deltaOps,
+  ) {
+    final result = <InlineDocumentImageMeta>[];
+    final seen = <String>{};
+
+    for (final rawOp in deltaOps) {
+      if (rawOp is! Map) continue;
+      final insert = rawOp['insert'];
+      if (insert is! Map) continue;
+
+      if (insert.containsKey('image') && insert['image'] is String) {
+        final src = (insert['image'] as String).trim();
+        if (src.isEmpty) continue;
+        if (src.startsWith('data:image/')) {
+          final id = deterministicInlineImageId(src);
+          if (!seen.add(id)) continue;
+          final decoded = tryDecodeDataImageUri(src);
+          if (decoded != null) {
+            result.add(
+              InlineDocumentImageMeta(
+                imageId: id,
+                rawSource: src,
+                mimeType: decoded.mimeType,
+                extension: decoded.extension,
+                isDataUri: true,
+                bytes: decoded.bytes,
+              ),
+            );
+          }
+        } else if (src.startsWith('candlebook://image/')) {
+          final id = src.substring('candlebook://image/'.length).trim();
+          if (id.isNotEmpty && seen.add(id)) {
+            result.add(
+              InlineDocumentImageMeta(
+                imageId: id,
+                rawSource: src,
+                mimeType: 'image/webp',
+                extension: 'webp',
+                isDataUri: false,
+              ),
+            );
+          }
+        }
+        continue;
+      }
+
+      dynamic customImg;
+      if (insert.containsKey('candlebook_image')) {
+        customImg = insert['candlebook_image'];
+      } else if (insert['custom'] is String) {
+        try {
+          final decoded = jsonDecode(insert['custom'] as String);
+          if (decoded is Map) {
+            customImg = decoded['candlebook_image'];
+          }
+        } catch (_) {}
+      }
+      if (customImg != null) {
+        String imgId = '';
+        if (customImg is Map) {
+          imgId = (customImg['imageId'] as String?)?.trim() ?? '';
+        } else if (customImg is String) {
+          try {
+            final m = jsonDecode(customImg);
+            if (m is Map) {
+              imgId = (m['imageId'] as String?)?.trim() ?? '';
+            }
+          } catch (_) {}
+        }
+        if (imgId.isNotEmpty && seen.add(imgId)) {
+          result.add(
+            InlineDocumentImageMeta(
+              imageId: imgId,
+              rawSource: 'candlebook://image/$imgId',
+              mimeType: 'image/webp',
+              extension: 'webp',
+              isDataUri: false,
+            ),
+          );
+        }
+      }
+    }
+
+    return result;
   }
 
   static String encode({

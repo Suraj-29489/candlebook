@@ -361,6 +361,20 @@ class CandlebookBackupCodec {
         );
       }
     }
+    for (final ii in NotebookDocumentCodec.extractInlineImages(decodedDoc.deltaOps)) {
+      if (seenImageIds.add(ii.imageId)) {
+        images.add(
+          BackedUpImageMeta(
+            id: ii.imageId,
+            driveFileName: '${ii.imageId}.${ii.extension}',
+            originalFilename: 'inline_chart.${ii.extension}',
+            width: 0,
+            height: 0,
+            displayWidth: 420.0,
+          ),
+        );
+      }
+    }
 
     final now = DateTime.now().toUtc();
     return ParsedEntryBackup(

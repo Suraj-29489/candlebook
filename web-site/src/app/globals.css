@@ -220,6 +220,19 @@ body {
   background-color: #D6BE9F;
 }
 
+.cb-quill-host .ql-editor img {
+  display: block;
+  max-width: 100%;
+  height: auto;
+  max-height: 520px;
+  object-fit: contain;
+  margin: 10px 0;
+  border-radius: 10px;
+  border: 1px solid #D6BE9F;
+  background: #FFF9F0;
+  box-shadow: 0 4px 12px rgba(112, 70, 40, 0.1);
+}
+
 /* Custom subtle scrollbars */
 ::-webkit-scrollbar {
   width: 8px;
