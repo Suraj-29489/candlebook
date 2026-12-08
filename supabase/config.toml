@@ -1,4 +1,4 @@
-# Supabase local configuration for Trading Journal (Candlebook)
+# Supabase local configuration for Candlebook
 project_id = "candlebook"
 
 [api]

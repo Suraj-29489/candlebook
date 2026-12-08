@@ -1,6 +1,6 @@
 import 'package:material_ui/material_ui.dart';
 
-/// Displays the official Trading Journal (Candlebook) app emblem cleanly
+/// Displays the official Candlebook app emblem cleanly
 /// across splash, sidebar navigation, headers, and authentication screens.
 class AppBrandIcon extends StatelessWidget {
   const AppBrandIcon({

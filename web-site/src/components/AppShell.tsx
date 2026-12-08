@@ -62,7 +62,7 @@ export function AppShell({ children }: { children: React.ReactNode }) {
             {APP_CONSTANTS.productName}
           </p>
           <p className="truncate text-[11.5px] font-medium text-[#8C6B51]">
-            {APP_CONSTANTS.journalPageTitle}
+            {APP_CONSTANTS.tagline}
           </p>
         </div>
       </div>

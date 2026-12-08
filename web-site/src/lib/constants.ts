@@ -2,7 +2,7 @@ import { PaperTheme } from '@/types/journal';
 
 export const APP_CONSTANTS = {
   productName: 'Candlebook',
-  journalPageTitle: 'Trading Journal',
+  journalPageTitle: 'Candlebook',
   appVersion: '1.0.0',
   tagline: 'Quiet pages for deliberate reflection',
   desktopBreakpoint: 920,

@@ -1,8 +1,8 @@
-# Trading Journal (Candlebook)
+# Candlebook
 
-A warm, paper-textured, cross-platform digital trading diary built with **Flutter**, **Dart**, **Riverpod**, **Flutter Quill**, **Drift (SQLite)**, and **Supabase**.
+A warm, paper-textured, cross-platform digital notebook for traders built with **Flutter**, **Dart**, **Riverpod**, **Flutter Quill**, **Drift (SQLite)**, and **Next.js**.
 
-The visible product name across the UI is **Trading Journal** (internal codename: `candlebook`).
+The product name across Web, Android, and all platforms is **Candlebook**.
 
 ---
 
@@ -27,7 +27,7 @@ The visible product name across the UI is **Trading Journal** (internal codename
 ## Project Structure
 
 ```text
-Trading Journal/
+Candlebook/
 ├── android/
 ├── ios/
 ├── web/
@@ -94,12 +94,12 @@ Trading Journal/
 
 ## Google Cloud Console & Google Drive Backup Setup
 
-Trading Journal supports optional user-controlled backups to Google Drive under **`Settings → Cloud Storage — Google Drive`**. It strictly requests only the least-privilege `https://www.googleapis.com/auth/drive.file` scope (accessing only `Candlebook/<Year>/<YYYY-MM>/` files created by the app) and keeps OAuth access tokens exclusively in memory.
+Candlebook supports optional user-controlled backups to Google Drive under **`Settings → Cloud Storage — Google Drive`**. It strictly requests only the least-privilege `https://www.googleapis.com/auth/drive.file` scope (accessing only `Candlebook/<Year>/<YYYY-MM>/` files created by the app) and keeps OAuth access tokens exclusively in memory.
 
 1. Open [Google Cloud Console](https://console.cloud.google.com/) and select or create a project.
 2. Enable the **Google Drive API** under **APIs & Services → Library**.
 3. Configure the **OAuth consent screen**:
-   - Choose **External** (or Internal), add app name `Trading Journal`, and add the non-sensitive/restricted scope `.../auth/drive.file`.
+   - Choose **External** (or Internal), add app name `Candlebook`, and add the non-sensitive/restricted scope `.../auth/drive.file`.
    - Add test users while in Testing mode.
 4. Create OAuth 2.0 Client IDs under **APIs & Services → Credentials**:
    - **Web application**:

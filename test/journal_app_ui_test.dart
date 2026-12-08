@@ -21,11 +21,11 @@ void main() {
         overrides: [
           appDatabaseProvider.overrideWithValue(db),
         ],
-        child: const TradingJournalApp(),
+        child: const CandlebookApp(),
       ),
     );
 
-    // Splash renders centered Trading Journal title.
+    // Splash renders centered Candlebook title.
     expect(find.text(AppConstants.productName), findsOneWidget);
 
     // Advance past splash animation (~1.7s).
@@ -66,7 +66,7 @@ void main() {
         overrides: [
           appDatabaseProvider.overrideWithValue(db),
         ],
-        child: const TradingJournalApp(),
+        child: const CandlebookApp(),
       ),
     );
 

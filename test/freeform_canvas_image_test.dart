@@ -113,7 +113,7 @@ void main() {
         overrides: [
           appDatabaseProvider.overrideWithValue(db),
         ],
-        child: const TradingJournalApp(),
+        child: const CandlebookApp(),
       ),
     );
 

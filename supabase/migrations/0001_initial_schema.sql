@@ -1,4 +1,4 @@
--- Trading Journal (Candlebook) — Initial Supabase Schema, RLS, and Storage Policies
+-- Candlebook — Initial Supabase Schema, RLS, and Storage Policies
 -- Run via `supabase db push` or Supabase SQL Editor.
 
 create extension if not exists "pgcrypto";

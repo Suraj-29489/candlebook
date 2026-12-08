@@ -1,6 +1,6 @@
 import 'package:material_ui/material_ui.dart';
 
-/// Editorial vintage notebook palette for Trading Journal.
+/// Editorial vintage notebook palette for Candlebook.
 class AppColors {
   AppColors._();
 

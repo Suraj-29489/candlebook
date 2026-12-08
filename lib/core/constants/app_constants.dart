@@ -1,11 +1,11 @@
 import 'package:material_ui/material_ui.dart';
 
-/// Core product constants for Candlebook (Trading Journal).
+/// Core product constants for Candlebook.
 class AppConstants {
   AppConstants._();
 
   static const String productName = 'Candlebook';
-  static const String journalPageTitle = 'Trading Journal';
+  static const String journalPageTitle = 'Candlebook';
   static const String internalCodename = 'Candlebook';
   static const String appVersion = '1.0.0';
   static const String tagline = 'Quiet pages for deliberate reflection';

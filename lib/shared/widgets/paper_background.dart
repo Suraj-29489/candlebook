@@ -2,7 +2,7 @@ import 'dart:math' as math;
 import 'package:material_ui/material_ui.dart';
 import 'package:candlebook/core/theme/app_colors.dart';
 
-/// Warm cream paper-textured canvas used across every screen in Trading Journal.
+/// Warm cream paper-textured canvas used across every screen in Candlebook.
 class PaperBackground extends StatelessWidget {
   const PaperBackground({
     super.key,

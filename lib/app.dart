@@ -9,8 +9,8 @@ import 'package:candlebook/core/routing/app_router.dart';
 import 'package:candlebook/core/theme/app_theme.dart';
 import 'package:candlebook/shared/providers/app_providers.dart';
 
-class TradingJournalApp extends ConsumerWidget {
-  const TradingJournalApp({super.key});
+class CandlebookApp extends ConsumerWidget {
+  const CandlebookApp({super.key});
 
   @override
   Widget build(BuildContext context, WidgetRef ref) {

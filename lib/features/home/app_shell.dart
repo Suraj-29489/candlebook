@@ -118,7 +118,9 @@ class _WebsiteDesktopShell extends ConsumerWidget {
                               ),
                               const SizedBox(height: 1),
                               Text(
-                                AppConstants.journalPageTitle,
+                                AppConstants.tagline,
+                                maxLines: 1,
+                                overflow: TextOverflow.ellipsis,
                                 style: AppTheme.handwritingStyle(
                                   fontSize: 15.5,
                                   color: AppColors.mutedInk,

@@ -4,7 +4,7 @@ import './globals.css';
 
 export const metadata: Metadata = {
   title: {
-    default: 'Candlebook — Trading Journal',
+    default: 'Candlebook',
     template: '%s — Candlebook',
   },
   description:
