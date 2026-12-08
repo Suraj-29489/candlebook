@@ -335,8 +335,9 @@ class AuthNotifier extends Notifier<UserProfile> {
   }
 
   Future<void> _cacheAvatarBytesFromUrl(String? url) async {
-    final clean = url?.trim();
+    var clean = url?.trim();
     if (clean == null || clean.isEmpty) return;
+    if (clean.startsWith('//')) clean = 'https:$clean';
     try {
       final res = await http.get(
         Uri.parse(clean),
@@ -352,8 +353,9 @@ class AuthNotifier extends Notifier<UserProfile> {
   }
 
   Future<void> updateAvatarIfMissing(String? avatarUrl) async {
-    final clean = avatarUrl?.trim();
+    var clean = avatarUrl?.trim();
     if (clean == null || clean.isEmpty) return;
+    if (clean.startsWith('//')) clean = 'https:$clean';
     if (state.avatarUrl == null || state.avatarUrl!.isEmpty) {
       state = state.copyWith(avatarUrl: clean);
     }
@@ -747,6 +749,19 @@ class SyncController extends Notifier<SyncStatusState> {
 
             if (runInteractive && !driveState.isConnected) {
               await ref.read(googleDriveBackupProvider.notifier).connectDrive();
+            }
+
+            // Backfill Google profile photo silently via Drive /about if missing or uncached
+            if (user.avatarUrl == null ||
+                user.avatarUrl!.isEmpty ||
+                ref.read(cachedAvatarBytesProvider) == null) {
+              final silentInfo = await driveService.fetchAccountInfoSilent();
+              if (silentInfo?.avatarUrl != null &&
+                  silentInfo!.avatarUrl!.isNotEmpty) {
+                await ref
+                    .read(activeUserProvider.notifier)
+                    .updateAvatarIfMissing(silentInfo.avatarUrl);
+              }
             }
 
             final pulled = await driveService.restoreFromDrive(

@@ -1200,11 +1200,28 @@ export async function fetchAllFromGoogleDrive(
                 );
                 if (parsed) {
                   const existing = entriesByDate.get(parsed.entry.entryDateKey);
-                  if (
+                  const existingEmpty = existing
+                    ? !existing.entry.plainText.trim() && !existing.entry.title.trim()
+                    : true;
+                  const parsedEmpty =
+                    !parsed.entry.plainText.trim() && !parsed.entry.title.trim();
+                  const shouldUseParsed =
                     !existing ||
-                    parsed.entry.updatedAt > existing.entry.updatedAt
-                  ) {
-                    entriesByDate.set(parsed.entry.entryDateKey, parsed);
+                    (existingEmpty && !parsedEmpty) ||
+                    (!(parsedEmpty && !existingEmpty) &&
+                      parsed.entry.updatedAt > existing.entry.updatedAt);
+                  if (shouldUseParsed) {
+                    const mergedImages = existing
+                      ? Array.from(
+                          new Map(
+                            [...existing.images, ...parsed.images].map((im) => [im.id, im])
+                          ).values()
+                        )
+                      : parsed.images;
+                    entriesByDate.set(parsed.entry.entryDateKey, {
+                      ...parsed,
+                      images: mergedImages,
+                    });
                     entryFileIdsByDateKey.set(parsed.entry.entryDateKey, dc.id);
                   }
                   if (!v2DatesPresent.has(parsed.entry.entryDateKey)) {
@@ -1232,11 +1249,28 @@ export async function fetchAllFromGoogleDrive(
           );
           if (parsed) {
             const existing = entriesByDate.get(parsed.entry.entryDateKey);
-            if (
+            const existingEmpty = existing
+              ? !existing.entry.plainText.trim() && !existing.entry.title.trim()
+              : true;
+            const parsedEmpty =
+              !parsed.entry.plainText.trim() && !parsed.entry.title.trim();
+            const shouldUseParsed =
               !existing ||
-              parsed.entry.updatedAt > existing.entry.updatedAt
-            ) {
-              entriesByDate.set(parsed.entry.entryDateKey, parsed);
+              (existingEmpty && !parsedEmpty) ||
+              (!(parsedEmpty && !existingEmpty) &&
+                parsed.entry.updatedAt > existing.entry.updatedAt);
+            if (shouldUseParsed) {
+              const mergedImages = existing
+                ? Array.from(
+                    new Map(
+                      [...existing.images, ...parsed.images].map((im) => [im.id, im])
+                    ).values()
+                  )
+                : parsed.images;
+              entriesByDate.set(parsed.entry.entryDateKey, {
+                ...parsed,
+                images: mergedImages,
+              });
               entryFileIdsByDateKey.set(parsed.entry.entryDateKey, item.id);
             }
             if (!v2DatesPresent.has(parsed.entry.entryDateKey)) {

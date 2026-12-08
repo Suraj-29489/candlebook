@@ -7,7 +7,7 @@ class AppConstants {
   static const String productName = 'Candlebook';
   static const String journalPageTitle = 'Candlebook';
   static const String internalCodename = 'Candlebook';
-  static const String appVersion = '1.0.0';
+  static const String appVersion = '1.1.0';
   static const String tagline = 'Quiet pages for deliberate reflection';
 
   /// Optional highlighted section presets users may insert, edit, or remove.

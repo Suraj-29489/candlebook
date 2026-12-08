@@ -133,6 +133,36 @@ class GoogleDriveService {
 
   Future<GoogleDriveAccountInfo> connect() => _auth.connectInteractive();
 
+  /// Fetches the Google account display name/email/avatar silently if an active
+  /// `drive.file` token is already available (no interactive sign-in UI).
+  Future<GoogleDriveAccountInfo?> fetchAccountInfoSilent() async {
+    try {
+      final token = await _auth.obtainAccessToken(interactive: false);
+      final res = await _http.get(
+        Uri.parse(
+          'https://www.googleapis.com/drive/v3/about?fields=user(displayName,emailAddress,photoLink)',
+        ),
+        headers: {'Authorization': 'Bearer $token'},
+      );
+      if (res.statusCode == 200) {
+        final decoded = jsonDecode(res.body) as Map<String, dynamic>;
+        final user = decoded['user'] as Map<String, dynamic>?;
+        final email = (user?['emailAddress'] as String?)?.trim() ?? '';
+        final name = (user?['displayName'] as String?)?.trim() ?? '';
+        var photo = (user?['photoLink'] as String?)?.trim() ?? '';
+        if (photo.startsWith('//')) photo = 'https:$photo';
+        if (email.isNotEmpty || photo.isNotEmpty) {
+          return GoogleDriveAccountInfo(
+            email: email,
+            displayName: name.isNotEmpty ? name : email,
+            avatarUrl: photo.isEmpty ? null : photo,
+          );
+        }
+      }
+    } catch (_) {}
+    return null;
+  }
+
   Future<void> disconnect() async {
     _clearCaches();
     await _auth.disconnect();
@@ -148,6 +178,42 @@ class GoogleDriveService {
     _deletedEntryIdsCache.clear();
     _deletedImageIdsCache.clear();
     _indexLoadedFromDrive = false;
+  }
+
+  ParsedEntryBackup _preferRicherParsedBackup(
+    ParsedEntryBackup? existing,
+    ParsedEntryBackup incoming,
+  ) {
+    if (existing == null) return incoming;
+    final unionImages = <String, BackedUpImageMeta>{
+      for (final m in existing.images) m.id: m,
+      for (final m in incoming.images) m.id: m,
+    }.values.toList();
+
+    final existingEmpty = existing.plainText.trim().isEmpty &&
+        existing.title.trim().isEmpty;
+    final incomingEmpty = incoming.plainText.trim().isEmpty &&
+        incoming.title.trim().isEmpty;
+
+    final pickIncoming = (existingEmpty && !incomingEmpty) ||
+        (!(!existingEmpty && incomingEmpty) &&
+            incoming.updatedAt.isAfter(existing.updatedAt));
+    final winner = pickIncoming ? incoming : existing;
+    return ParsedEntryBackup(
+      entryDateKey: winner.entryDateKey,
+      title: winner.title,
+      contentJson: winner.contentJson,
+      plainText: winner.plainText,
+      mood: winner.mood,
+      showMarginLine: winner.showMarginLine,
+      createdAt: winner.createdAt,
+      updatedAt: winner.updatedAt,
+      tags: winner.tags.isNotEmpty ? winner.tags : existing.tags,
+      tagIds: winner.tagIds.isNotEmpty ? winner.tagIds : existing.tagIds,
+      contentHash: winner.contentHash,
+      images: unionImages,
+      isLegacyJson: winner.isLegacyJson,
+    );
   }
 
   // --------------------------------------------------------------------------
@@ -808,10 +874,21 @@ class GoogleDriveService {
 
           for (final dateFolder in dateFolders) {
             final dateKey = dateFolder.name;
-            // Skip downloading already-migrated unchanged legacy dates if V2 exists
+            // Skip downloading already-migrated unchanged legacy dates if V2 has real prose
             final idxEntry = _indexByDate[dateKey];
+            final v2Parsed = parsedByDate[dateKey];
+            final localExisting = localByDate[dateKey];
+            final hasNonEmptyNonLegacy =
+                (v2Parsed != null &&
+                    (v2Parsed.plainText.trim().isNotEmpty ||
+                        v2Parsed.title.trim().isNotEmpty)) ||
+                (v2Parsed == null &&
+                    localExisting != null &&
+                    (localExisting.plainText.trim().isNotEmpty ||
+                        localExisting.title.trim().isNotEmpty));
             if (v2DatesPresent.contains(dateKey) &&
-                idxEntry?.migratedFromLegacy == true) {
+                idxEntry?.migratedFromLegacy == true &&
+                hasNonEmptyNonLegacy) {
               continue;
             }
 
@@ -856,11 +933,10 @@ class GoogleDriveService {
               final rawJson =
                   await _downloadTextFile(token: token, fileId: file.id);
               final parsed = CandlebookBackupCodec.parseSingleEntry(rawJson);
-              final existingParsed = parsedByDate[parsed.entryDateKey];
-              if (existingParsed == null ||
-                  parsed.updatedAt.isAfter(existingParsed.updatedAt)) {
-                parsedByDate[parsed.entryDateKey] = parsed;
-              }
+              parsedByDate[parsed.entryDateKey] = _preferRicherParsedBackup(
+                parsedByDate[parsed.entryDateKey],
+                parsed,
+              );
             }
           }
 
@@ -871,18 +947,28 @@ class GoogleDriveService {
                 c.name.endsWith('.candlebook.v1.json'),
           )) {
             final dateGuess = file.name.substring(0, 10);
+            final v2Parsed = parsedByDate[dateGuess];
+            final localExisting = localByDate[dateGuess];
+            final hasNonEmptyNonLegacy =
+                (v2Parsed != null &&
+                    (v2Parsed.plainText.trim().isNotEmpty ||
+                        v2Parsed.title.trim().isNotEmpty)) ||
+                (v2Parsed == null &&
+                    localExisting != null &&
+                    (localExisting.plainText.trim().isNotEmpty ||
+                        localExisting.title.trim().isNotEmpty));
             if (v2DatesPresent.contains(dateGuess) &&
-                _indexByDate[dateGuess]?.migratedFromLegacy == true) {
+                _indexByDate[dateGuess]?.migratedFromLegacy == true &&
+                hasNonEmptyNonLegacy) {
               continue;
             }
             final rawJson =
                 await _downloadTextFile(token: token, fileId: file.id);
             final parsed = CandlebookBackupCodec.parseSingleEntry(rawJson);
-            final existingParsed = parsedByDate[parsed.entryDateKey];
-            if (existingParsed == null ||
-                parsed.updatedAt.isAfter(existingParsed.updatedAt)) {
-              parsedByDate[parsed.entryDateKey] = parsed;
-            }
+            parsedByDate[parsed.entryDateKey] = _preferRicherParsedBackup(
+              parsedByDate[parsed.entryDateKey],
+              parsed,
+            );
           }
         },
       );

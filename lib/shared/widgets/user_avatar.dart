@@ -38,10 +38,16 @@ class _UserAvatarState extends ConsumerState<UserAvatar> {
     }
   }
 
+  String _normalizeUrl(String? raw) {
+    final clean = raw?.trim() ?? '';
+    if (clean.startsWith('//')) return 'https:$clean';
+    return clean;
+  }
+
   @override
   Widget build(BuildContext context) {
     final cachedBytes = ref.watch(cachedAvatarBytesProvider);
-    final url = widget.avatarUrl?.trim() ?? '';
+    final url = _normalizeUrl(widget.avatarUrl);
     final diameter = widget.radius * 2;
     final letter = (widget.fallbackInitial ??
             (widget.displayName.trim().isNotEmpty
@@ -76,6 +82,10 @@ class _UserAvatarState extends ConsumerState<UserAvatar> {
           height: diameter,
           fit: BoxFit.cover,
           gaplessPlayback: true,
+          frameBuilder: (_, child, frame, wasSynchronouslyLoaded) {
+            if (wasSynchronouslyLoaded || frame != null) return child;
+            return fallbackWidget();
+          },
           errorBuilder: (_, _, _) => fallbackWidget(),
         ),
       );
@@ -90,6 +100,10 @@ class _UserAvatarState extends ConsumerState<UserAvatar> {
           fit: BoxFit.cover,
           gaplessPlayback: true,
           headers: const {'Accept': 'image/*'},
+          frameBuilder: (_, child, frame, wasSynchronouslyLoaded) {
+            if (wasSynchronouslyLoaded || frame != null) return child;
+            return fallbackWidget();
+          },
           errorBuilder: (_, _, _) {
             WidgetsBinding.instance.addPostFrameCallback((_) {
               if (mounted && _failedUrl != url) {

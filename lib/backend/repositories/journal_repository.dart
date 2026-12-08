@@ -163,22 +163,11 @@ Future<JournalEntry> upsertRestoredEntry(JournalEntry entry) async {
     var healedCount = 0;
     for (final entry in entries) {
       final entryImgs = imagesByEntry[entry.id] ?? const <JournalImageRecord>[];
-      final healedDoc = NotebookDocumentCodec.healToInFlowDocument(
-        entry.contentJson,
-        extraImages: entryImgs,
-      );
-
       var working = entry;
-      var updatedNeeded = healedDoc.changed;
-      if (healedDoc.changed) {
-        working = working.copyWith(
-          contentJson: healedDoc.contentJson,
-          plainText: working.plainText.trim().isNotEmpty
-              ? working.plainText
-              : healedDoc.plainText,
-        );
-      }
+      var updatedNeeded = false;
 
+      // Evaluate conflict BEFORE appending orphaned gallery images to local draft,
+      // so an empty local page with synced gallery images still adopts full cloud notes.
       if (working.hasConflict) {
         final remote = working.remoteConflictVersion;
         if (remote == null) {
@@ -247,6 +236,20 @@ Future<JournalEntry> upsertRestoredEntry(JournalEntry entry) async {
             updatedNeeded = true;
           }
         }
+      }
+
+      final healedDoc = NotebookDocumentCodec.healToInFlowDocument(
+        working.contentJson,
+        extraImages: entryImgs,
+      );
+      if (healedDoc.changed) {
+        working = working.copyWith(
+          contentJson: healedDoc.contentJson,
+          plainText: working.plainText.trim().isNotEmpty
+              ? working.plainText
+              : healedDoc.plainText,
+        );
+        updatedNeeded = true;
       }
 
       if (updatedNeeded) {

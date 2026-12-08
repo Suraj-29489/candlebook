@@ -129,23 +129,29 @@ class GoogleSignInDriveAuthGateway implements GoogleDriveAuthGateway {
     return null;
   }
 
+  String? _normalizePhotoUrl(String? raw) {
+    final clean = raw?.trim();
+    if (clean == null || clean.isEmpty) return null;
+    if (clean.startsWith('//')) return 'https:$clean';
+    return clean;
+  }
+
   Future<String?> _resolveBestAvatarUrl({
     required String? directPhotoUrl,
     required String? idToken,
   }) async {
-    final direct = directPhotoUrl?.trim();
-    if (direct != null && direct.isNotEmpty) return direct;
-    final fromJwt = _extractPictureFromIdToken(idToken);
-    if (fromJwt != null && fromJwt.isNotEmpty) return fromJwt;
+    final direct = _normalizePhotoUrl(directPhotoUrl);
+    if (direct != null) return direct;
+    final fromJwt = _normalizePhotoUrl(_extractPictureFromIdToken(idToken));
+    if (fromJwt != null) return fromJwt;
     try {
       final authz = await GoogleSignIn.instance.authorizationClient
           .authorizationForScopes(_kGoogleIdentityScopes);
       if (authz != null && authz.accessToken.isNotEmpty) {
         _inMemoryIdentityAccessToken = authz.accessToken;
         final info = await _fetchUserInfoProfile(authz.accessToken);
-        if (info.avatarUrl != null && info.avatarUrl!.trim().isNotEmpty) {
-          return info.avatarUrl!.trim();
-        }
+        final resolved = _normalizePhotoUrl(info.avatarUrl);
+        if (resolved != null) return resolved;
       }
     } catch (_) {}
     return null;
@@ -376,10 +382,9 @@ class GoogleSignInDriveAuthGateway implements GoogleDriveAuthGateway {
         final name = (user?['displayName'] as String?)?.trim() ??
             _sharedAccount?.displayName ??
             (email.isNotEmpty ? email.split('@').first : 'Google User');
-        final photoLink = (user?['photoLink'] as String?)?.trim();
-        final resolvedAvatar = (photoLink != null && photoLink.isNotEmpty)
-            ? photoLink
-            : _sharedAccount?.photoUrl;
+        final photoLink = _normalizePhotoUrl(user?['photoLink'] as String?);
+        final resolvedAvatar =
+            photoLink ?? _normalizePhotoUrl(_sharedAccount?.photoUrl);
         if (email.isNotEmpty) {
           return GoogleDriveAccountInfo(
             email: email,
