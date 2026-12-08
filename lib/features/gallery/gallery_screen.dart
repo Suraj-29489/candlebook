@@ -42,7 +42,7 @@ class GalleryScreen extends ConsumerWidget {
       seenIds.add(img.id);
       final entry = entryById[img.entryId] ?? entryByImageId[img.id];
       final dateKey = entry?.entryDateKey ??
-          JournalDateUtils.toDateKey(img.createdAt.toLocal());
+          JournalDateUtils.toIstDateKey(img.createdAt);
       grouped.putIfAbsent(dateKey, () => []).add(img);
     }
     for (final e in entries) {

@@ -45,6 +45,7 @@ app.*.map.json
 /android/app/release
 /android/.gradle/
 /android/local.properties
+/android/gradle/local.properties
 /android/key.properties
 *.apk
 *.aab

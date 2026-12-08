@@ -14,10 +14,8 @@ import 'package:candlebook/core/theme/app_colors.dart';
 import 'package:candlebook/core/theme/app_theme.dart';
 import 'package:candlebook/core/utilities/date_utils.dart';
 import 'package:candlebook/features/image_cropper/freeform_image_cropper_dialog.dart';
-import 'package:candlebook/features/journal_editor/models/canvas_image_item.dart';
 import 'package:candlebook/features/journal_editor/models/notebook_document_codec.dart';
 import 'package:candlebook/features/journal_editor/widgets/conflict_resolution_dialog.dart';
-import 'package:candlebook/features/journal_editor/widgets/freeform_canvas_image.dart';
 import 'package:candlebook/features/journal_editor/widgets/notebook_divider_embed.dart';
 import 'package:candlebook/features/journal_editor/widgets/notebook_image_embed.dart';
 import 'package:candlebook/features/journal_editor/widgets/synchronized_ruled_lines.dart';
@@ -57,8 +55,6 @@ class _JournalEditorScreenState extends ConsumerState<JournalEditorScreen> {
   String? _selectedMood;
   bool _showMarginLine = true;
   List<String> _selectedTagIds = [];
-  List<CanvasImageItem> _canvasImages = [];
-  String? _selectedCanvasImageId;
   final Map<String, Uint8List> _imageBytesCache = {};
   double _lastCanvasWidth = 640.0;
 
@@ -67,7 +63,6 @@ class _JournalEditorScreenState extends ConsumerState<JournalEditorScreen> {
   bool _isSaving = false;
   DateTime? _lastSavedAt;
   Timer? _autosaveTimer;
-  double _scrollOffset = 0.0;
   bool _showSectionTemplates = false;
   int _editorRevision = 0;
   int _controllerGeneration = 0;
@@ -81,13 +76,7 @@ class _JournalEditorScreenState extends ConsumerState<JournalEditorScreen> {
     _titleController = TextEditingController();
     _quillController = QuillController.basic();
     _editorFocusNode = FocusNode();
-    _pageScrollController = ScrollController()
-      ..addListener(() {
-        if (!mounted) return;
-        setState(() {
-          _scrollOffset = _pageScrollController.offset;
-        });
-      });
+    _pageScrollController = ScrollController();
     _editorScrollController = ScrollController();
 
     _titleController.addListener(_onDocumentEdited);
@@ -124,21 +113,41 @@ class _JournalEditorScreenState extends ConsumerState<JournalEditorScreen> {
     setState(() => _isLoading = true);
     final user = ref.read(activeUserProvider);
     final repo = ref.read(journalRepositoryProvider);
-    final existing = await repo.getEntryByDate(user.id, _entryDate);
+    var existing = await repo.getEntryByDate(user.id, _entryDate);
     final defaultMargin = await repo.getPreference('default_margin_line');
+
+    final existingImgs = existing != null
+        ? await repo.getImagesForEntry(existing.id)
+        : const <JournalImageRecord>[];
+
+    final healedDoc = existing != null
+        ? NotebookDocumentCodec.healToInFlowDocument(
+            existing.contentJson,
+            extraImages: existingImgs,
+          )
+        : const (
+            deltaOps: <dynamic>[
+              {'insert': '\n'}
+            ],
+            contentJson: '[{"insert":"\\n"}]',
+            plainText: '',
+            changed: false,
+          );
+
+    if (existing != null && healedDoc.changed) {
+      existing = await repo.upsertRestoredEntry(
+        existing.copyWith(
+          contentJson: healedDoc.contentJson,
+          plainText: existing.plainText.trim().isNotEmpty
+              ? existing.plainText
+              : healedDoc.plainText,
+        ),
+      );
+    }
 
     _quillController.removeListener(_onQuillChanged);
 
-    final decodedDoc = existing != null
-        ? NotebookDocumentCodec.decode(existing.contentJson)
-        : const DecodedNotebookDocument(
-            deltaOps: [
-              {'insert': '\n'}
-            ],
-            canvasImages: [],
-          );
-
-    final doc = _safeQuillDocument(decodedDoc.deltaOps);
+    final doc = _safeQuillDocument(healedDoc.deltaOps);
 
     final previousController = _quillController;
     _quillController = QuillController(
@@ -160,11 +169,11 @@ class _JournalEditorScreenState extends ConsumerState<JournalEditorScreen> {
       _selectedMood = existing?.mood;
       _showMarginLine = existing?.showMarginLine ?? (defaultMargin != 'false');
       _selectedTagIds = List<String>.from(existing?.tagIds ?? const []);
-      _canvasImages = List<CanvasImageItem>.from(decodedDoc.canvasImages);
-      _selectedCanvasImageId = null;
       _isLoading = false;
       _isDirty = false;
-      _lastSavedAt = existing?.updatedAt.toLocal();
+      _lastSavedAt = existing != null
+          ? JournalDateUtils.toIst(existing.updatedAt)
+          : null;
       _editorRevision++;
     });
   }
@@ -217,9 +226,11 @@ class _JournalEditorScreenState extends ConsumerState<JournalEditorScreen> {
     try {
       final user = ref.read(activeUserProvider);
       final repo = ref.read(journalRepositoryProvider);
-      final opsJson = NotebookDocumentCodec.encode(
-        deltaOps: _quillController.document.toDelta().toJson(),
-        canvasImages: _canvasImages,
+      final healed = NotebookDocumentCodec.healToInFlowDocument(
+        NotebookDocumentCodec.encode(
+          deltaOps: _quillController.document.toDelta().toJson(),
+          canvasImages: const [],
+        ),
       );
       final plain = _quillController.document.toPlainText().trimRight();
 
@@ -228,8 +239,8 @@ class _JournalEditorScreenState extends ConsumerState<JournalEditorScreen> {
         userId: user.id,
         entryDate: _entryDate,
         title: _titleController.text,
-        contentJson: opsJson,
-        plainText: plain,
+        contentJson: healed.contentJson,
+        plainText: plain.isNotEmpty ? plain : healed.plainText,
         mood: _selectedMood,
         showMarginLine: _showMarginLine,
         tagIds: _selectedTagIds,
@@ -241,7 +252,7 @@ class _JournalEditorScreenState extends ConsumerState<JournalEditorScreen> {
         _currentEntry = saved;
         _isDirty = false;
         _isSaving = false;
-        _lastSavedAt = saved.updatedAt.toLocal();
+        _lastSavedAt = JournalDateUtils.toIst(saved.updatedAt);
       });
 
       if (showFeedback) {
@@ -324,11 +335,11 @@ class _JournalEditorScreenState extends ConsumerState<JournalEditorScreen> {
     }
 
     if (!mounted) return;
-    final decoded = NotebookDocumentCodec.decode(updated.contentJson);
+    final healed = NotebookDocumentCodec.healToInFlowDocument(updated.contentJson);
     _quillController.removeListener(_onQuillChanged);
     final previousController = _quillController;
     _quillController = QuillController(
-      document: _safeQuillDocument(decoded.deltaOps),
+      document: _safeQuillDocument(healed.deltaOps),
       selection: const TextSelection.collapsed(offset: 0),
     )..addListener(_onQuillChanged);
     _controllerGeneration++;
@@ -340,17 +351,22 @@ class _JournalEditorScreenState extends ConsumerState<JournalEditorScreen> {
     setState(() {
       _currentEntry = updated;
       _selectedMood = updated.mood;
-      _canvasImages = decoded.canvasImages;
-      _selectedCanvasImageId = null;
+      _selectedTagIds = List<String>.from(updated.tagIds);
+      _showMarginLine = updated.showMarginLine;
       _isDirty = false;
+      _lastSavedAt = JournalDateUtils.toIst(updated.updatedAt);
+      _editorRevision++;
     });
   }
 
   // --------------------------------------------------------------------------
-  // Image Picking, Automatic Cropping & Free-Positioned Canvas Controls
+  // Image Picking, Automatic Cropping & Locked In-Flow Embed Controls
   // --------------------------------------------------------------------------
 
-  Future<void> _pickAndInsertImage({String? replaceCanvasImageId}) async {
+  Future<void> _pickAndInsertImage({
+    int? replaceOffset,
+    NotebookImageEmbedPayload? replacePayload,
+  }) async {
     final source = await _chooseImageSource();
     if (source == null || !mounted) return;
 
@@ -390,16 +406,13 @@ class _JournalEditorScreenState extends ConsumerState<JournalEditorScreen> {
       return;
     }
 
-    // Mandatory automatic crop interface before inserting.
     final cropped = await FreeformImageCropperDialog.show(
       context,
       imageBytes: rawBytes,
       filename: filename,
     );
 
-    if (cropped == null || !mounted) {
-      return; // User cancelled cropping; insert nothing.
-    }
+    if (cropped == null || !mounted) return;
 
     final ensuredEntry = _currentEntry ??
         await _persistEntry(showFeedback: false, triggerSync: false);
@@ -407,7 +420,10 @@ class _JournalEditorScreenState extends ConsumerState<JournalEditorScreen> {
 
     final user = ref.read(activeUserProvider);
     final repo = ref.read(journalRepositoryProvider);
-    final aspect = cropped.height > 0 ? cropped.width / cropped.height : 1.5;
+    final defaultWidth = NotebookDocumentCodec.widthForSizePreset(
+      replacePayload?.sizePreset ?? 'M',
+      maxWidth: math.max(220.0, _lastCanvasWidth - 24.0),
+    );
 
     final savedImg = await repo.saveCroppedImage(
       userId: user.id,
@@ -416,76 +432,41 @@ class _JournalEditorScreenState extends ConsumerState<JournalEditorScreen> {
       width: cropped.width,
       height: cropped.height,
       originalFilename: cropped.filename,
-      displayWidth: 320.0,
+      displayWidth: replacePayload?.displayWidth ?? defaultWidth,
     );
     _imageBytesCache[savedImg.id] = cropped.bytes;
-
     if (!mounted) return;
 
-    if (replaceCanvasImageId != null) {
-      final idx =
-          _canvasImages.indexWhere((e) => e.imageId == replaceCanvasImageId);
-      if (idx != -1) {
-        final oldItem = _canvasImages[idx];
-        final nextWidth = oldItem.width.clamp(
-          CanvasImageItem.minWidth,
-          math.max(CanvasImageItem.minWidth, _lastCanvasWidth),
-        );
-        final nextHeight = (nextWidth / aspect).clamp(
-          CanvasImageItem.minHeight,
-          1200.0,
-        );
-        final replacement = oldItem
-            .copyWith(
-              imageId: savedImg.id,
-              storagePath: savedImg.storagePath,
-              width: nextWidth.toDouble(),
-              height: nextHeight.toDouble(),
-              naturalAspectRatio: aspect,
-            )
-            .clampedToBounds(maxPageWidth: _lastCanvasWidth);
+    final nextPayload = NotebookImageEmbedPayload(
+      imageId: savedImg.id,
+      storagePath: savedImg.storagePath,
+      displayWidth: savedImg.displayWidth ?? defaultWidth,
+      sizePreset: replacePayload?.sizePreset ??
+          NotebookDocumentCodec.sizePresetFromWidth(
+            savedImg.displayWidth ?? defaultWidth,
+          ),
+    );
 
-        setState(() {
-          _canvasImages = [..._canvasImages]..[idx] = replacement;
-          _selectedCanvasImageId = replacement.imageId;
-        });
-        await repo.deleteImage(oldItem.imageId);
-      }
-    } else {
-      final defaultW = math.min(320.0, math.max(180.0, _lastCanvasWidth * 0.65));
-      final defaultH = (defaultW / aspect).clamp(CanvasImageItem.minHeight, 620.0);
-      final maxZ = _canvasImages.fold<int>(
-        -1,
-        (best, item) => math.max(best, item.zIndex),
+    if (replaceOffset != null && replacePayload != null) {
+      _quillController.replaceText(
+        replaceOffset,
+        1,
+        CustomBlockEmbed(
+          NotebookImageEmbedBuilder.embedType,
+          nextPayload.toJsonString(),
+        ),
+        TextSelection.collapsed(offset: replaceOffset + 1),
       );
-      final stagger = (_canvasImages.length % 4) * 22.0;
-      final startX = (24.0 + stagger)
-          .clamp(0.0, math.max(0.0, _lastCanvasWidth - defaultW));
-      final startY = (_scrollOffset + 150.0 + stagger).clamp(110.0, 2400.0);
-
-      final item = CanvasImageItem(
-        imageId: savedImg.id,
-        storagePath: savedImg.storagePath,
-        x: startX.toDouble(),
-        y: startY.toDouble(),
-        width: defaultW.toDouble(),
-        height: defaultH.toDouble(),
-        zIndex: maxZ + 1,
-        lockAspect: true,
-        naturalAspectRatio: aspect,
-      ).clampedToBounds(maxPageWidth: _lastCanvasWidth);
-
-      setState(() {
-        _canvasImages = [..._canvasImages, item];
-        _selectedCanvasImageId = item.imageId;
-      });
+      await repo.deleteImage(replacePayload.imageId);
+    } else {
+      _insertInFlowImageEmbed(nextPayload);
     }
 
     if (savedImg.uploadStatus == ImageUploadStatus.failed && mounted) {
       ScaffoldMessenger.of(context).showSnackBar(
         const SnackBar(
           content: Text(
-            'Image placed on page locally; cloud upload can be retried on the image.',
+            'Saved locally cleanly — cloud upload will sync automatically when online.',
           ),
         ),
       );
@@ -495,11 +476,40 @@ class _JournalEditorScreenState extends ConsumerState<JournalEditorScreen> {
     await _persistEntry(showFeedback: false, triggerSync: true);
   }
 
-  Future<void> _recropCanvasImage(CanvasImageItem item) async {
-    var bytes = _imageBytesCache[item.imageId];
+  void _insertInFlowImageEmbed(NotebookImageEmbedPayload payload) {
+    final docLen = _quillController.document.length;
+    var index = _quillController.selection.baseOffset.clamp(0, docLen - 1);
+    final plain = _quillController.document.toPlainText();
+    if (index > 0 && index <= plain.length && plain[index - 1] != '\n') {
+      _quillController.document.insert(index, '\n');
+      index += 1;
+    }
+
+    final embed = CustomBlockEmbed(
+      NotebookImageEmbedBuilder.embedType,
+      payload.toJsonString(),
+    );
+    _quillController.replaceText(
+      index,
+      0,
+      embed,
+      TextSelection.collapsed(offset: index + 1),
+    );
+    _quillController.document.insert(index + 1, '\n');
+    _quillController.updateSelection(
+      TextSelection.collapsed(offset: index + 2),
+      ChangeSource.local,
+    );
+  }
+
+  Future<void> _recropInlineImage(
+    int offset,
+    NotebookImageEmbedPayload payload,
+  ) async {
+    var bytes = _imageBytesCache[payload.imageId];
     if (bytes == null) {
       final repo = ref.read(journalRepositoryProvider);
-      final rec = await repo.getImageById(item.imageId);
+      final rec = await repo.getImageById(payload.imageId);
       if (rec != null) {
         bytes = await repo.resolveImageBytes(rec);
       }
@@ -516,7 +526,7 @@ class _JournalEditorScreenState extends ConsumerState<JournalEditorScreen> {
     final cropped = await FreeformImageCropperDialog.show(
       context,
       imageBytes: bytes,
-      filename: 'cropped_${item.imageId}.png',
+      filename: 'cropped_${payload.imageId}.webp',
     );
     if (cropped == null || !mounted) return;
 
@@ -526,7 +536,7 @@ class _JournalEditorScreenState extends ConsumerState<JournalEditorScreen> {
 
     final user = ref.read(activeUserProvider);
     final repo = ref.read(journalRepositoryProvider);
-    final aspect = cropped.height > 0 ? cropped.width / cropped.height : 1.5;
+    final width = payload.displayWidth ?? 360.0;
 
     final savedImg = await repo.saveCroppedImage(
       userId: user.id,
@@ -535,110 +545,29 @@ class _JournalEditorScreenState extends ConsumerState<JournalEditorScreen> {
       width: cropped.width,
       height: cropped.height,
       originalFilename: cropped.filename,
-      displayWidth: item.width,
+      displayWidth: width,
     );
     _imageBytesCache[savedImg.id] = cropped.bytes;
+    if (!mounted) return;
 
-    final idx = _canvasImages.indexWhere((e) => e.imageId == item.imageId);
-    if (idx != -1 && mounted) {
-      final nextH = (item.width / aspect).clamp(CanvasImageItem.minHeight, 1200.0);
-      final updated = item
-          .copyWith(
-            imageId: savedImg.id,
-            storagePath: savedImg.storagePath,
-            height: nextH.toDouble(),
-            naturalAspectRatio: aspect,
-          )
-          .clampedToBounds(maxPageWidth: _lastCanvasWidth);
-
-      setState(() {
-        _canvasImages = [..._canvasImages]..[idx] = updated;
-        _selectedCanvasImageId = updated.imageId;
-      });
-      await repo.deleteImage(item.imageId);
-      _onDocumentEdited();
-      await _persistEntry(showFeedback: false, triggerSync: true);
-    }
-  }
-
-  void _updateCanvasImageLive(CanvasImageItem updated) {
-    final idx = _canvasImages.indexWhere((e) => e.imageId == updated.imageId);
-    if (idx == -1) return;
-    setState(() {
-      _canvasImages = [..._canvasImages]..[idx] = updated;
-      if (!_isDirty) _isDirty = true;
-    });
-  }
-
-  void _commitCanvasImageChange() {
-    _onDocumentEdited();
-  }
-
-  void _applySizePreset(CanvasImageItem item, double targetWidth) {
-    final clampedW = targetWidth.clamp(
-      CanvasImageItem.minWidth,
-      math.max(CanvasImageItem.minWidth, _lastCanvasWidth),
+    final updatedPayload = NotebookImageEmbedPayload(
+      imageId: savedImg.id,
+      storagePath: savedImg.storagePath,
+      displayWidth: width,
+      sizePreset: payload.sizePreset ??
+          NotebookDocumentCodec.sizePresetFromWidth(width),
+      caption: payload.caption,
     );
-    final aspect = item.naturalAspectRatio > 0.05
-        ? item.naturalAspectRatio
-        : (item.width / math.max(1.0, item.height));
-    final nextH = (clampedW / aspect).clamp(CanvasImageItem.minHeight, 1200.0);
-    final updated = item
-        .copyWith(width: clampedW.toDouble(), height: nextH.toDouble())
-        .clampedToBounds(maxPageWidth: _lastCanvasWidth);
-    _updateCanvasImageLive(updated);
-    _commitCanvasImageChange();
-  }
-
-  void _toggleAspectLock(CanvasImageItem item) {
-    final updated = item.copyWith(lockAspect: !item.lockAspect);
-    _updateCanvasImageLive(updated);
-    _commitCanvasImageChange();
-  }
-
-  void _bringForward(CanvasImageItem item) {
-    final sorted = [..._canvasImages]
-      ..sort((a, b) => a.zIndex.compareTo(b.zIndex));
-    final idx = sorted.indexWhere((e) => e.imageId == item.imageId);
-    if (idx == -1 || idx == sorted.length - 1) return;
-
-    final next = sorted[idx + 1];
-    sorted[idx + 1] = item.copyWith(zIndex: idx + 1);
-    sorted[idx] = next.copyWith(zIndex: idx);
-
-    for (var i = 0; i < sorted.length; i++) {
-      sorted[i] = sorted[i].copyWith(zIndex: i);
-    }
-    setState(() => _canvasImages = sorted);
-    _commitCanvasImageChange();
-  }
-
-  void _sendBackward(CanvasImageItem item) {
-    final sorted = [..._canvasImages]
-      ..sort((a, b) => a.zIndex.compareTo(b.zIndex));
-    final idx = sorted.indexWhere((e) => e.imageId == item.imageId);
-    if (idx <= 0) return;
-
-    final prev = sorted[idx - 1];
-    sorted[idx - 1] = item.copyWith(zIndex: idx - 1);
-    sorted[idx] = prev.copyWith(zIndex: idx);
-
-    for (var i = 0; i < sorted.length; i++) {
-      sorted[i] = sorted[i].copyWith(zIndex: i);
-    }
-    setState(() => _canvasImages = sorted);
-    _commitCanvasImageChange();
-  }
-
-  Future<void> _deleteCanvasImage(CanvasImageItem item) async {
-    setState(() {
-      _canvasImages =
-          _canvasImages.where((e) => e.imageId != item.imageId).toList();
-      if (_selectedCanvasImageId == item.imageId) {
-        _selectedCanvasImageId = null;
-      }
-    });
-    await ref.read(journalRepositoryProvider).deleteImage(item.imageId);
+    _quillController.replaceText(
+      offset,
+      1,
+      CustomBlockEmbed(
+        NotebookImageEmbedBuilder.embedType,
+        updatedPayload.toJsonString(),
+      ),
+      TextSelection.collapsed(offset: offset + 1),
+    );
+    await repo.deleteImage(payload.imageId);
     _onDocumentEdited();
     await _persistEntry(showFeedback: false, triggerSync: true);
   }
@@ -677,7 +606,6 @@ class _JournalEditorScreenState extends ConsumerState<JournalEditorScreen> {
     );
   }
 
-  // Legacy inline image embed helpers (kept for backwards compatibility)
   Future<void> _resizeLegacyInlineImage(
     int offset,
     NotebookImageEmbedPayload payload,
@@ -687,6 +615,7 @@ class _JournalEditorScreenState extends ConsumerState<JournalEditorScreen> {
       imageId: payload.imageId,
       storagePath: payload.storagePath,
       displayWidth: nextWidth,
+      sizePreset: NotebookDocumentCodec.sizePresetFromWidth(nextWidth),
       caption: payload.caption,
     );
     _quillController.replaceText(
@@ -701,6 +630,8 @@ class _JournalEditorScreenState extends ConsumerState<JournalEditorScreen> {
     await ref
         .read(journalRepositoryProvider)
         .updateImageDisplayWidth(payload.imageId, nextWidth);
+    _onDocumentEdited();
+    await _persistEntry(showFeedback: false, triggerSync: true);
   }
 
   Future<void> _deleteLegacyInlineImage(
@@ -714,6 +645,8 @@ class _JournalEditorScreenState extends ConsumerState<JournalEditorScreen> {
       TextSelection.collapsed(offset: offset),
     );
     await ref.read(journalRepositoryProvider).deleteImage(payload.imageId);
+    _onDocumentEdited();
+    await _persistEntry(showFeedback: false, triggerSync: true);
   }
 
   Future<void> _deleteWebInlineImage(int offset, String? imageId) async {
@@ -1051,21 +984,48 @@ class _JournalEditorScreenState extends ConsumerState<JournalEditorScreen> {
 
   @override
   Widget build(BuildContext context) {
+    ref.listen<SyncStatusState>(syncControllerProvider, (prev, next) {
+      if (prev?.isSyncing == true &&
+          !next.isSyncing &&
+          !_isDirty &&
+          !_isSaving &&
+          mounted) {
+        unawaited(_loadEntry());
+      }
+    });
+    ref.listen<GoogleDriveBackupState>(googleDriveBackupProvider, (prev, next) {
+      if (prev?.isBackingUp == true &&
+          !next.isBackingUp &&
+          !_isDirty &&
+          !_isSaving &&
+          mounted) {
+        unawaited(_loadEntry());
+      }
+    });
+
     final allTags =
         ref.watch(journalTagsProvider).value ?? const <JournalTag>[];
     final selectedTags =
         allTags.where((t) => _selectedTagIds.contains(t.id)).toList();
     final user = ref.watch(activeUserProvider);
+    final isOnline = ref.watch(onlineStatusProvider);
+    final driveState = ref.watch(googleDriveBackupProvider);
+    final syncState = ref.watch(syncControllerProvider);
+    final isActivelySyncing = driveState.isBackingUp || syncState.isSyncing;
 
     final badgeState = _currentEntry?.hasConflict == true
         ? SyncIndicatorState.conflict
         : (_isSaving || _isDirty
             ? SyncIndicatorState.saving
-            : (user.isLocalOnly
-                ? SyncIndicatorState.offlineDraft
-                : (_currentEntry?.syncStatus == EntrySyncStatus.pendingUpsert
+            : (isActivelySyncing
+                ? SyncIndicatorState.syncing
+                : (user.isLocalOnly
                     ? SyncIndicatorState.offlineDraft
-                    : SyncIndicatorState.synced)));
+                    : (!isOnline ||
+                            _currentEntry?.syncStatus ==
+                                EntrySyncStatus.pendingUpsert
+                        ? SyncIndicatorState.offlineDraft
+                        : SyncIndicatorState.synced))));
 
     final width = MediaQuery.sizeOf(context).width;
     final isCompact = width < 720;
@@ -1073,23 +1033,7 @@ class _JournalEditorScreenState extends ConsumerState<JournalEditorScreen> {
     final baseFontSize = prefs.writingFontSize;
     final baseSerif = prefs.writingFontFamily == WritingFontFamily.serif;
     final linePitch = math.max(AppConstants.ruledLineHeight, baseFontSize * 2.0);
-
-    final sortedCanvasImages = [..._canvasImages]
-      ..sort((a, b) => a.zIndex.compareTo(b.zIndex));
-    final selectedItem = _selectedCanvasImageId == null
-        ? null
-        : sortedCanvasImages
-            .where((e) => e.imageId == _selectedCanvasImageId)
-            .firstOrNull;
-    final selectedIdx = selectedItem == null
-        ? -1
-        : sortedCanvasImages.indexWhere((e) => e.imageId == selectedItem.imageId);
-
-    final maxImageBottom = sortedCanvasImages.fold<double>(
-      0.0,
-      (maxY, item) => math.max(maxY, item.y + item.height + 64.0),
-    );
-    final minEditorAreaHeight = math.max(460.0, maxImageBottom);
+    const minEditorAreaHeight = 460.0;
 
     final outerHorizontalPad = isCompact ? 6.0 : 28.0;
     final marginOffset = isCompact ? 28.0 : 52.0;
@@ -1155,17 +1099,26 @@ class _JournalEditorScreenState extends ConsumerState<JournalEditorScreen> {
                               ? 'Saving…'
                               : (_isDirty
                                   ? 'Unsaved'
-                                  : (_lastSavedAt != null
-                                      ? (user.isLocalOnly
-                                          ? 'Saved locally'
-                                          : (_currentEntry?.syncStatus ==
-                                                  EntrySyncStatus.pendingUpsert
-                                              ? 'Pending sync'
-                                              : 'Synced'))
-                                      : 'Blank')),
+                                  : (isActivelySyncing
+                                      ? 'Syncing…'
+                                      : (_lastSavedAt != null
+                                          ? (user.isLocalOnly
+                                              ? 'Saved locally'
+                                              : (!isOnline
+                                                  ? 'Offline'
+                                                  : (_currentEntry?.syncStatus ==
+                                                          EntrySyncStatus
+                                                              .pendingUpsert
+                                                      ? 'Pending'
+                                                      : 'Synced')))
+                                          : 'Blank'))),
                           onTap: _currentEntry?.hasConflict == true
                               ? _openConflictDialog
-                              : null,
+                              : (!isActivelySyncing && !user.isLocalOnly
+                                  ? () => ref
+                                      .read(syncControllerProvider.notifier)
+                                      .syncNow(interactive: true)
+                                  : null),
                         ),
                       ),
                     ),
@@ -1314,17 +1267,25 @@ class _JournalEditorScreenState extends ConsumerState<JournalEditorScreen> {
                           ? 'Saving…'
                           : (_isDirty
                               ? 'Unsaved edits'
-                              : (_lastSavedAt != null
-                                  ? (user.isLocalOnly
-                                      ? 'Saved locally'
-                                      : (_currentEntry?.syncStatus ==
-                                              EntrySyncStatus.pendingUpsert
-                                          ? 'Pending sync'
-                                          : 'Saved'))
-                                  : 'Blank page')),
+                              : (isActivelySyncing
+                                  ? 'Syncing…'
+                                  : (_lastSavedAt != null
+                                      ? (user.isLocalOnly
+                                          ? 'Saved locally'
+                                          : (!isOnline
+                                              ? 'Offline — queued'
+                                              : (_currentEntry?.syncStatus ==
+                                                      EntrySyncStatus.pendingUpsert
+                                                  ? 'Pending sync'
+                                                  : 'Synced')))
+                                      : 'Blank page'))),
                       onTap: _currentEntry?.hasConflict == true
                           ? _openConflictDialog
-                          : null,
+                          : (!isActivelySyncing && !user.isLocalOnly
+                              ? () => ref
+                                  .read(syncControllerProvider.notifier)
+                                  .syncNow(interactive: true)
+                              : null),
                     ),
                   ),
                   IconButton(
@@ -1464,31 +1425,14 @@ class _JournalEditorScreenState extends ConsumerState<JournalEditorScreen> {
                                         );
                                         _lastCanvasWidth = pageWidth;
 
-                                        return Stack(
-                                          clipBehavior: Clip.none,
-                                          children: [
-                                            // Base Document Layer (Header + Rich Text Editor)
-                                            Listener(
-                                              behavior:
-                                                  HitTestBehavior.translucent,
-                                              onPointerDown: (_) {
-                                                if (_selectedCanvasImageId !=
-                                                    null) {
-                                                  setState(() =>
-                                                      _selectedCanvasImageId =
-                                                          null);
-                                                }
-                                              },
-                                              child: ConstrainedBox(
-                                                constraints: BoxConstraints(
-                                                  minHeight:
-                                                      minEditorAreaHeight,
-                                                ),
-                                                child: Column(
-                                                  crossAxisAlignment:
-                                                      CrossAxisAlignment
-                                                          .stretch,
-                                                  children: [
+                                        return ConstrainedBox(
+                                          constraints: const BoxConstraints(
+                                            minHeight: minEditorAreaHeight,
+                                          ),
+                                          child: Column(
+                                            crossAxisAlignment:
+                                                CrossAxisAlignment.stretch,
+                                            children: [
                                                     // Handwritten date caption
                                                     Row(
                                                       children: [
@@ -1725,11 +1669,8 @@ class _JournalEditorScreenState extends ConsumerState<JournalEditorScreen> {
                                                           _editorRevision,
                                                       child: ConstrainedBox(
                                                         constraints:
-                                                            BoxConstraints(
-                                                          minHeight: math.max(
-                                                            416.0,
-                                                            maxImageBottom,
-                                                          ),
+                                                            const BoxConstraints(
+                                                          minHeight: 416.0,
                                                         ),
                                                         child: QuillEditor(
                                                           key: ValueKey(
@@ -1773,9 +1714,16 @@ class _JournalEditorScreenState extends ConsumerState<JournalEditorScreen> {
                                                               NotebookImageEmbedBuilder(
                                                                 onResize:
                                                                     _resizeLegacyInlineImage,
+                                                                onCrop:
+                                                                    _recropInlineImage,
                                                                 onReplace: (offset,
-                                                                        _) =>
-                                                                    _pickAndInsertImage(),
+                                                                        payload) =>
+                                                                    _pickAndInsertImage(
+                                                                  replaceOffset:
+                                                                      offset,
+                                                                  replacePayload:
+                                                                      payload,
+                                                                ),
                                                                 onDelete:
                                                                     _deleteLegacyInlineImage,
                                                               ),
@@ -1787,81 +1735,8 @@ class _JournalEditorScreenState extends ConsumerState<JournalEditorScreen> {
                                                     ),
                                                   ],
                                                 ),
-                                              ),
-                                            ),
-
-                                            // Free-Positioned Overlapping Screenshot Layer
-                                            for (final item
-                                                in sortedCanvasImages)
-                                              FreeformCanvasImage(
-                                                key: ValueKey(
-                                                    'canvas_${item.imageId}'),
-                                                item: item.clampedToBounds(
-                                                  maxPageWidth: pageWidth,
-                                                ),
-                                                isSelected:
-                                                    _selectedCanvasImageId ==
-                                                        item.imageId,
-                                                maxPageWidth: pageWidth,
-                                                onSelect: () => setState(() =>
-                                                    _selectedCanvasImageId =
-                                                        item.imageId),
-                                                onUpdate: _updateCanvasImageLive,
-                                                onInteractionEnd:
-                                                    _commitCanvasImageChange,
-                                                onLoadedBytes: (bytes) {
-                                                  _imageBytesCache[
-                                                      item.imageId] = bytes;
-                                                },
-                                              ),
-
-                                            // Floating Controls Toolbar for Selected Image
-                                            if (selectedItem != null)
-                                              SelectedImageFloatingToolbar(
-                                                item: selectedItem
-                                                    .clampedToBounds(
-                                                  maxPageWidth: pageWidth,
-                                                ),
-                                                maxPageWidth: pageWidth,
-                                                canBringForward: selectedIdx >=
-                                                        0 &&
-                                                    selectedIdx <
-                                                        sortedCanvasImages
-                                                                .length -
-                                                            1,
-                                                canSendBackward:
-                                                    selectedIdx > 0,
-                                                onPresetSmall: () =>
-                                                    _applySizePreset(
-                                                        selectedItem, 180.0),
-                                                onPresetMedium: () =>
-                                                    _applySizePreset(
-                                                        selectedItem, 320.0),
-                                                onPresetLarge: () =>
-                                                    _applySizePreset(
-                                                        selectedItem, 480.0),
-                                                onToggleLockAspect: () =>
-                                                    _toggleAspectLock(
-                                                        selectedItem),
-                                                onCrop: () =>
-                                                    _recropCanvasImage(
-                                                        selectedItem),
-                                                onReplace: () =>
-                                                    _pickAndInsertImage(
-                                                  replaceCanvasImageId:
-                                                      selectedItem.imageId,
-                                                ),
-                                                onBringForward: () =>
-                                                    _bringForward(selectedItem),
-                                                onSendBackward: () =>
-                                                    _sendBackward(selectedItem),
-                                                onDelete: () =>
-                                                    _deleteCanvasImage(
-                                                        selectedItem),
-                                              ),
-                                          ],
-                                        );
-                                      },
+                                              );
+                                        },
                                     ),
                                   ),
                                 ),

@@ -3,6 +3,7 @@ import 'package:material_ui/material_ui.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:go_router/go_router.dart';
 import 'package:candlebook/core/constants/app_constants.dart';
+import 'package:candlebook/core/utilities/date_utils.dart';
 import 'package:candlebook/features/authentication/auth_screen.dart';
 import 'package:candlebook/features/calendar/monthly_calendar_screen.dart';
 import 'package:candlebook/features/calendar/yearly_calendar_screen.dart';
@@ -40,10 +41,11 @@ final appRouterProvider = Provider<GoRouter>((ref) {
       GoRoute(
         path: '/calendar/month/:year/:month',
         builder: (context, state) {
+          final todayIst = JournalDateUtils.todayIst();
           final year = int.tryParse(state.pathParameters['year'] ?? '') ??
-              DateTime.now().year;
+              todayIst.year;
           final month = int.tryParse(state.pathParameters['month'] ?? '') ??
-              DateTime.now().month;
+              todayIst.month;
           return MonthlyCalendarScreen(
             initialYear: year,
             initialMonth: month,

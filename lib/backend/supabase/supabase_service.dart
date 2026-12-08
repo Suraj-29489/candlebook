@@ -181,23 +181,28 @@ class SupabaseService {
         .eq('id', user.id)
         .maybeSingle();
 
+    final fallback = currentProfileFromSession() ?? UserProfile.guest;
     if (row != null) {
+      final rowAvatar = (row['avatar_url'] as String?)?.trim();
+      final resolvedAvatar =
+          (rowAvatar != null && rowAvatar.isNotEmpty) ? rowAvatar : fallback.avatarUrl;
       return UserProfile(
         id: user.id,
         displayName: (row['display_name'] as String?)?.trim().isNotEmpty == true
             ? (row['display_name'] as String).trim()
-            : (user.email?.split('@').first ?? 'Trader'),
+            : fallback.displayName,
         email: (row['email'] as String?) ?? user.email ?? '',
-        avatarUrl: row['avatar_url'] as String?,
+        avatarUrl: resolvedAvatar,
         isLocalOnly: false,
       );
     }
 
-    final fallback = currentProfileFromSession() ?? UserProfile.guest;
     await c.from('profiles').upsert({
       'id': user.id,
       'display_name': fallback.displayName,
       'email': fallback.email,
+      if (fallback.avatarUrl != null && fallback.avatarUrl!.isNotEmpty)
+        'avatar_url': fallback.avatarUrl,
     });
     return fallback;
   }

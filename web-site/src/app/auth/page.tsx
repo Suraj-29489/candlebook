@@ -15,6 +15,7 @@ import {
 } from 'lucide-react';
 import { AppBrandIcon } from '@/components/AppBrandIcon';
 import { NotebookPageCard, PaperBackground } from '@/components/PaperCanvas';
+import { UserAvatar } from '@/components/UserAvatar';
 import { useCandlebook } from '@/lib/CandlebookContext';
 import { APP_CONSTANTS } from '@/lib/constants';
 
@@ -116,18 +117,11 @@ function AuthView() {
           {isSignedIn ? (
             <div className="mt-6 space-y-5">
               <div className="flex items-center gap-3 rounded-xl border border-[#D6BE9F] bg-[#F4E9D9]/65 p-4">
-                {profile.avatarUrl ? (
-                  // eslint-disable-next-line @next/next/no-img-element
-                  <img
-                    src={profile.avatarUrl}
-                    alt={profile.displayName || 'Google User'}
-                    className="h-11 w-11 rounded-full border border-[#D6BE9F] object-cover"
-                  />
-                ) : (
-                  <div className="flex h-11 w-11 items-center justify-center rounded-full bg-[#704628]/15 text-base font-bold text-[#704628]">
-                    {(profile.displayName || 'G').slice(0, 1).toUpperCase()}
-                  </div>
-                )}
+                <UserAvatar
+                  avatarUrl={profile.avatarUrl}
+                  displayName={profile.displayName || 'G'}
+                  size="md"
+                />
                 <div className="min-w-0 flex-1">
                   <p className="truncate text-sm font-bold text-[#432815]">
                     {profile.displayName || 'Google Account'}

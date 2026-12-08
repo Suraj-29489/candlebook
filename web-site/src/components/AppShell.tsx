@@ -17,6 +17,7 @@ import {
 } from 'lucide-react';
 import { AppBrandIcon } from '@/components/AppBrandIcon';
 import { PaperBackground } from '@/components/PaperCanvas';
+import { UserAvatar } from '@/components/UserAvatar';
 import { useCandlebook } from '@/lib/CandlebookContext';
 import { APP_CONSTANTS, PAPER_THEME_CONFIG } from '@/lib/constants';
 import { toDateKey, todayLocal } from '@/lib/dateUtils';
@@ -113,9 +114,11 @@ export function AppShell({ children }: { children: React.ReactNode }) {
           onClick={onNavigate}
           className="flex items-center gap-2.5 rounded-xl border border-[#D6BE9F] bg-[#F4E9D9] px-3 py-2.5 transition hover:bg-[#F0E1CC]"
         >
-          <div className="flex h-8 w-8 shrink-0 items-center justify-center rounded-full bg-[#704628]/15 text-xs font-bold text-[#704628]">
-            {(profile.displayName || 'L').slice(0, 1).toUpperCase()}
-          </div>
+          <UserAvatar
+            avatarUrl={isGuest ? null : profile.avatarUrl}
+            displayName={isGuest ? 'L' : profile.displayName}
+            size="sm"
+          />
           <div className="min-w-0 flex-1">
             <p className="truncate text-[13px] font-semibold text-[#432815]">
               {isGuest

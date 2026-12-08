@@ -171,6 +171,7 @@ export function CandlebookProvider({
   }, []);
 
   const loadLocalCollection = useCallback(async (userId: string) => {
+    await syncEngine.autoHealAllEntriesAndConflicts(userId);
     const [rawEntries, nextTags, rawImages] = await Promise.all([
       localStore.getAllEntries(userId),
       localStore.getAllTags(userId),
@@ -751,49 +752,67 @@ export function CandlebookProvider({
   }, [persistPreferences]);
 
   const backupToDrive = useCallback(async () => {
-    const token = await drive.authorizeGoogleDrive(true);
-    setHasDrivePermission(token.hasDriveScope);
-    const summary = await drive.backupAllToGoogleDrive(profileRef.current.id);
-    const record = {
-      backedUpAt: summary.completedAt,
-      entriesCount: summary.entriesBackedUp,
-      imagesCount: summary.imagesBackedUp,
-      status: `Backed up ${summary.entriesBackedUp} entries`,
-    };
-    await persistPreferences({
-      ...prefsRef.current,
-      driveMetadata: {
-        ...prefsRef.current.driveMetadata,
-        connectedEmail:
-          token.email ?? prefsRef.current.driveMetadata.connectedEmail,
-        connectedName:
-          token.name ?? prefsRef.current.driveMetadata.connectedName,
-        lastBackupAt: summary.completedAt,
-        lastStatus: record.status,
-        history: [record, ...prefsRef.current.driveMetadata.history].slice(
-          0,
-          10
-        ),
-      },
-    });
-    await loadLocalCollection(profileRef.current.id);
-    setSyncState('synced');
-    setSyncMessage(null);
-    return summary;
-  }, [loadLocalCollection, persistPreferences]);
-
-  const restoreFromDrive = useCallback(
-    async (mode: drive.DriveRestoreConflictMode) => {
+    if (syncingRef.current) {
+      throw new Error('Sync already in progress — please wait a moment.');
+    }
+    syncingRef.current = true;
+    try {
       const token = await drive.authorizeGoogleDrive(true);
       setHasDrivePermission(token.hasDriveScope);
-      const summary = await drive.restoreFromGoogleDrive(
-        profileRef.current.id,
-        mode
-      );
+      setSyncState('syncing');
+      const summary = await drive.backupAllToGoogleDrive(profileRef.current.id);
+      const record = {
+        backedUpAt: summary.completedAt,
+        entriesCount: summary.entriesBackedUp,
+        imagesCount: summary.imagesBackedUp,
+        status: `Backed up ${summary.entriesBackedUp} entries`,
+      };
+      await persistPreferences({
+        ...prefsRef.current,
+        driveMetadata: {
+          ...prefsRef.current.driveMetadata,
+          connectedEmail:
+            token.email ?? prefsRef.current.driveMetadata.connectedEmail,
+          connectedName:
+            token.name ?? prefsRef.current.driveMetadata.connectedName,
+          lastBackupAt: summary.completedAt,
+          lastStatus: record.status,
+          history: [record, ...prefsRef.current.driveMetadata.history].slice(
+            0,
+            10
+          ),
+        },
+      });
       await loadLocalCollection(profileRef.current.id);
       setSyncState('synced');
       setSyncMessage(null);
       return summary;
+    } finally {
+      syncingRef.current = false;
+    }
+  }, [loadLocalCollection, persistPreferences]);
+
+  const restoreFromDrive = useCallback(
+    async (mode: drive.DriveRestoreConflictMode) => {
+      if (syncingRef.current) {
+        throw new Error('Sync already in progress — please wait a moment.');
+      }
+      syncingRef.current = true;
+      try {
+        const token = await drive.authorizeGoogleDrive(true);
+        setHasDrivePermission(token.hasDriveScope);
+        setSyncState('syncing');
+        const summary = await drive.restoreFromGoogleDrive(
+          profileRef.current.id,
+          mode
+        );
+        await loadLocalCollection(profileRef.current.id);
+        setSyncState('synced');
+        setSyncMessage(null);
+        return summary;
+      } finally {
+        syncingRef.current = false;
+      }
     },
     [loadLocalCollection]
   );

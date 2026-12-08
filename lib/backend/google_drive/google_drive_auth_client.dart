@@ -114,6 +114,43 @@ class GoogleSignInDriveAuthGateway implements GoogleDriveAuthGateway {
     }
   }
 
+  String? _extractPictureFromIdToken(String? idToken) {
+    if (idToken == null || idToken.trim().isEmpty) return null;
+    try {
+      final parts = idToken.split('.');
+      if (parts.length < 2) return null;
+      final normalized = base64Url.normalize(parts[1]);
+      final payload = jsonDecode(utf8.decode(base64Url.decode(normalized)));
+      if (payload is Map<String, dynamic>) {
+        final pic = (payload['picture'] as String?)?.trim();
+        if (pic != null && pic.isNotEmpty) return pic;
+      }
+    } catch (_) {}
+    return null;
+  }
+
+  Future<String?> _resolveBestAvatarUrl({
+    required String? directPhotoUrl,
+    required String? idToken,
+  }) async {
+    final direct = directPhotoUrl?.trim();
+    if (direct != null && direct.isNotEmpty) return direct;
+    final fromJwt = _extractPictureFromIdToken(idToken);
+    if (fromJwt != null && fromJwt.isNotEmpty) return fromJwt;
+    try {
+      final authz = await GoogleSignIn.instance.authorizationClient
+          .authorizationForScopes(_kGoogleIdentityScopes);
+      if (authz != null && authz.accessToken.isNotEmpty) {
+        _inMemoryIdentityAccessToken = authz.accessToken;
+        final info = await _fetchUserInfoProfile(authz.accessToken);
+        if (info.avatarUrl != null && info.avatarUrl!.trim().isNotEmpty) {
+          return info.avatarUrl!.trim();
+        }
+      }
+    } catch (_) {}
+    return null;
+  }
+
   /// Signs into a Google account using Google's official OAuth flow on Android/iOS/Web.
   Future<GoogleAuthAccountResult> signInWithGoogleAccount() async {
     await ensureGoogleInitialized();
@@ -126,14 +163,19 @@ class GoogleSignInDriveAuthGateway implements GoogleDriveAuthGateway {
           scopeHint: _kGoogleIdentityScopes,
         );
         _sharedAccount = account;
+        final idToken = account.authentication.idToken;
+        final avatarUrl = await _resolveBestAvatarUrl(
+          directPhotoUrl: account.photoUrl,
+          idToken: idToken,
+        );
         return GoogleAuthAccountResult(
           googleId: account.id,
           email: account.email,
           displayName: (account.displayName ?? '').trim().isNotEmpty
               ? account.displayName!.trim()
               : account.email.split('@').first,
-          avatarUrl: account.photoUrl,
-          idToken: account.authentication.idToken,
+          avatarUrl: avatarUrl,
+          idToken: idToken,
         );
       }
 
@@ -224,14 +266,19 @@ class GoogleSignInDriveAuthGateway implements GoogleDriveAuthGateway {
       final account = await future;
       if (account == null) return null;
       _sharedAccount = account;
+      final idToken = account.authentication.idToken;
+      final avatarUrl = await _resolveBestAvatarUrl(
+        directPhotoUrl: account.photoUrl,
+        idToken: idToken,
+      );
       return GoogleAuthAccountResult(
         googleId: account.id,
         email: account.email,
         displayName: (account.displayName ?? '').trim().isNotEmpty
             ? account.displayName!.trim()
             : account.email.split('@').first,
-        avatarUrl: account.photoUrl,
-        idToken: account.authentication.idToken,
+        avatarUrl: avatarUrl,
+        idToken: idToken,
       );
     } catch (_) {
       return null;
@@ -316,7 +363,7 @@ class GoogleSignInDriveAuthGateway implements GoogleDriveAuthGateway {
     try {
       final res = await _http.get(
         Uri.parse(
-          'https://www.googleapis.com/drive/v3/about?fields=user(displayName,emailAddress)',
+          'https://www.googleapis.com/drive/v3/about?fields=user(displayName,emailAddress,photoLink)',
         ),
         headers: {'Authorization': 'Bearer $token'},
       );
@@ -329,14 +376,23 @@ class GoogleSignInDriveAuthGateway implements GoogleDriveAuthGateway {
         final name = (user?['displayName'] as String?)?.trim() ??
             _sharedAccount?.displayName ??
             (email.isNotEmpty ? email.split('@').first : 'Google User');
+        final photoLink = (user?['photoLink'] as String?)?.trim();
+        final resolvedAvatar = (photoLink != null && photoLink.isNotEmpty)
+            ? photoLink
+            : _sharedAccount?.photoUrl;
         if (email.isNotEmpty) {
-          return GoogleDriveAccountInfo(email: email, displayName: name);
+          return GoogleDriveAccountInfo(
+            email: email,
+            displayName: name,
+            avatarUrl: resolvedAvatar,
+          );
         }
       }
       if (_sharedAccount != null) {
         return GoogleDriveAccountInfo(
           email: _sharedAccount!.email,
           displayName: _sharedAccount!.displayName ?? _sharedAccount!.email,
+          avatarUrl: _sharedAccount!.photoUrl,
         );
       }
       throw const GoogleDriveException(

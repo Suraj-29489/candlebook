@@ -319,6 +319,14 @@ class LocalJournalStore {
         .map((rows) => rows.map(_mapImage).toList());
   }
 
+  Future<List<JournalImageRecord>> getAllImages(String userId) async {
+    final rows = await (_db.select(_db.localJournalImages)
+          ..where((t) => t.userId.equals(userId) & t.deletedAt.isNull())
+          ..orderBy([(t) => OrderingTerm.desc(t.createdAt)]))
+        .get();
+    return rows.map(_mapImage).toList();
+  }
+
   Future<List<JournalImageRecord>> getImagesForEntry(String entryId) async {
     final rows = await (_db.select(_db.localJournalImages)
           ..where((t) => t.entryId.equals(entryId) & t.deletedAt.isNull())

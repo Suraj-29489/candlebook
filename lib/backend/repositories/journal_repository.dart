@@ -4,9 +4,11 @@ import 'dart:typed_data';
 import 'package:connectivity_plus/connectivity_plus.dart';
 import 'package:uuid/uuid.dart';
 import 'package:candlebook/backend/local/local_journal_store.dart';
+import 'package:candlebook/backend/repositories/sync_conflict_helper.dart';
 import 'package:candlebook/backend/supabase/supabase_service.dart';
 import 'package:candlebook/core/constants/app_constants.dart';
 import 'package:candlebook/core/utilities/date_utils.dart';
+import 'package:candlebook/core/utilities/network_status_service.dart';
 import 'package:candlebook/features/journal_editor/models/notebook_document_codec.dart';
 import 'package:candlebook/shared/models/journal_entry_model.dart';
 import 'package:candlebook/shared/models/journal_image_model.dart';
@@ -46,7 +48,7 @@ class JournalRepository {
   final _uuid = const Uuid();
 
   bool _isSyncing = false;
-  StreamSubscription<List<ConnectivityResult>>? _connectivitySub;
+  StreamSubscription<bool>? _connectivitySub;
   void Function()? onSyncActivityChanged;
   Future<void> Function(JournalEntry savedEntry)? onEntrySaved;
   Future<void> Function()? onSettingsSynced;
@@ -72,17 +74,18 @@ class JournalRepository {
 
   void startConnectivityListener(String Function() getActiveUserId) {
     _connectivitySub?.cancel();
-    final conn = connectivity;
-    if (conn == null) return;
-    _connectivitySub = conn.onConnectivityChanged.listen((results) {
-      final hasNetwork = results.any((r) => r != ConnectivityResult.none);
-      if (hasNetwork) {
-        unawaited(syncAll(getActiveUserId()));
-        if (onConnectivityRestored != null) {
-          unawaited(onConnectivityRestored!());
+    _connectivitySub = NetworkStatusService.instance.watchOnlineStatus().listen(
+      (hasNetwork) {
+        if (hasNetwork) {
+          unawaited(syncAll(getActiveUserId()));
+          if (onConnectivityRestored != null) {
+            unawaited(onConnectivityRestored!());
+          }
         }
-      }
-    });
+      },
+      onError: (_) {},
+      cancelOnError: false,
+    );
   }
 
   void dispose() {
@@ -109,6 +112,9 @@ class JournalRepository {
   Future<JournalEntry?> getEntryById(String entryId) =>
       _local.getEntryById(entryId);
 
+  Future<List<JournalImageRecord>> getAllImages(String userId) =>
+      _local.getAllImages(userId);
+
   Future<List<JournalImageRecord>> getImagesForEntry(String entryId) =>
       _local.getImagesForEntry(entryId);
 
@@ -122,9 +128,134 @@ class JournalRepository {
       _local.getAllTags(userId);
 
 Future<JournalEntry> upsertRestoredEntry(JournalEntry entry) async {
-    final saved = await _local.upsertEntry(entry);
+    final existingImgs = await _local.getImagesForEntry(entry.id);
+    final healed = NotebookDocumentCodec.healToInFlowDocument(
+      entry.contentJson,
+      extraImages: existingImgs,
+    );
+    final sanitized = entry.copyWith(
+      contentJson: healed.contentJson,
+      plainText: entry.plainText.trim().isNotEmpty
+          ? entry.plainText
+          : healed.plainText,
+    );
+    final saved = await _local.upsertEntry(sanitized);
     await hydrateInlineImagesForEntry(saved);
     return saved;
+  }
+
+  /// Self-heals all entries for [userId]:
+  /// 1. Converts any legacy floating `canvasImages` / broken image embeds into
+  ///    locked in-flow block nodes without deleting any image.
+  /// 2. Re-anchors any orphaned images stored for the entry back at the end
+  ///    of its document body.
+  /// 3. Automatically resolves any false conflicts where one side is blank/empty
+  ///    (e.g., an empty local draft vs a populated cloud entry) or where content matches.
+  Future<int> autoHealEntriesAndConflicts(String userId) async {
+    final entries = await _local.getAllEntries(userId);
+    final allImages = await _local.getAllImages(userId);
+    final imagesByEntry = <String, List<JournalImageRecord>>{};
+    for (final img in allImages) {
+      if (img.deletedAt != null) continue;
+      imagesByEntry.putIfAbsent(img.entryId, () => <JournalImageRecord>[]).add(img);
+    }
+
+    var healedCount = 0;
+    for (final entry in entries) {
+      final entryImgs = imagesByEntry[entry.id] ?? const <JournalImageRecord>[];
+      final healedDoc = NotebookDocumentCodec.healToInFlowDocument(
+        entry.contentJson,
+        extraImages: entryImgs,
+      );
+
+      var working = entry;
+      var updatedNeeded = healedDoc.changed;
+      if (healedDoc.changed) {
+        working = working.copyWith(
+          contentJson: healedDoc.contentJson,
+          plainText: working.plainText.trim().isNotEmpty
+              ? working.plainText
+              : healedDoc.plainText,
+        );
+      }
+
+      if (working.hasConflict) {
+        final remote = working.remoteConflictVersion;
+        if (remote == null) {
+          working = working.copyWith(
+            clearConflict: true,
+            syncStatus: EntrySyncStatus.synced,
+          );
+          updatedNeeded = true;
+        } else {
+          final remoteHealed = NotebookDocumentCodec.healToInFlowDocument(
+            remote.contentJson,
+            extraImages: entryImgs,
+          );
+          final outcome = SyncConflictHelper.evaluateMerge(
+            entryDateKey: working.entryDateKey,
+            localTitle: working.title,
+            localContentJson: working.contentJson,
+            localPlainText: working.plainText,
+            localMood: working.mood,
+            localMargin: working.showMarginLine,
+            localUpdatedAt: working.updatedAt,
+            localBaseUpdatedAt: working.baseUpdatedAt,
+            localHasPendingEdits: working.syncStatus == EntrySyncStatus.pendingUpsert ||
+                working.syncStatus == EntrySyncStatus.conflict,
+            remoteTitle: remote.title,
+            remoteContentJson: remoteHealed.contentJson,
+            remotePlainText: remote.plainText.trim().isNotEmpty
+                ? remote.plainText
+                : remoteHealed.plainText,
+            remoteMood: remote.mood,
+            remoteMargin: remote.showMarginLine,
+            remoteUpdatedAt: remote.updatedAt,
+            flagDivergentWhenBothNonEmpty: true,
+          );
+
+          if (outcome == SyncMergeOutcome.adoptRemote) {
+            working = working.copyWith(
+              title: remote.title,
+              contentJson: remoteHealed.contentJson,
+              plainText: remote.plainText.trim().isNotEmpty
+                  ? remote.plainText
+                  : remoteHealed.plainText,
+              mood: remote.mood,
+              clearMood: remote.mood == null,
+              showMarginLine: remote.showMarginLine,
+              tagIds: remote.tagIds.isNotEmpty ? remote.tagIds : working.tagIds,
+              updatedAt: remote.updatedAt,
+              baseUpdatedAt: remote.updatedAt,
+              clearConflict: true,
+              syncStatus: EntrySyncStatus.synced,
+            );
+            updatedNeeded = true;
+          } else if (outcome == SyncMergeOutcome.keepLocal) {
+            working = working.copyWith(
+              clearConflict: true,
+              baseUpdatedAt: remote.updatedAt,
+              syncStatus: EntrySyncStatus.pendingUpsert,
+            );
+            updatedNeeded = true;
+          } else if (outcome == SyncMergeOutcome.identical) {
+            working = working.copyWith(
+              clearConflict: true,
+              baseUpdatedAt: remote.updatedAt,
+              syncStatus: EntrySyncStatus.synced,
+            );
+            updatedNeeded = true;
+          }
+        }
+      }
+
+      if (updatedNeeded) {
+        final saved = await _local.upsertEntry(working);
+        await hydrateInlineImagesForEntry(saved);
+        healedCount++;
+      }
+    }
+    return healedCount;
   }
 
   /// Extracts inline rich-text image embeds (`data:image/...` or
@@ -214,6 +345,11 @@ Future<JournalEntry> upsertRestoredEntry(JournalEntry entry) async {
         ? await _local.getEntryById(id)
         : await _local.getEntryByDateKey(userId, dateKey);
 
+    final healedDoc = NotebookDocumentCodec.healToInFlowDocument(contentJson);
+    final effectivePlain = plainText.trim().isNotEmpty
+        ? plainText
+        : healedDoc.plainText;
+
     final now = DateTime.now().toUtc();
     final isOfflineUser = userId == 'local-guest';
     final canSyncSupabase = !isOfflineUser && _supabase.isAvailable;
@@ -223,8 +359,8 @@ Future<JournalEntry> upsertRestoredEntry(JournalEntry entry) async {
       userId: userId,
       entryDateKey: dateKey,
       title: title,
-      contentJson: contentJson,
-      plainText: plainText,
+      contentJson: healedDoc.contentJson,
+      plainText: effectivePlain,
       mood: mood,
       showMarginLine: showMarginLine,
       tagIds: tagIds,
@@ -265,7 +401,12 @@ Future<JournalEntry> upsertRestoredEntry(JournalEntry entry) async {
   // --------------------------------------------------------------------------
 
   Future<JournalEntry> resolveConflictKeepLocal(JournalEntry entry) async {
+    final healed = NotebookDocumentCodec.healToInFlowDocument(entry.contentJson);
     final updated = entry.copyWith(
+      contentJson: healed.contentJson,
+      plainText: entry.plainText.trim().isNotEmpty
+          ? entry.plainText
+          : healed.plainText,
       clearConflict: true,
       baseUpdatedAt: entry.remoteConflictVersion?.updatedAt ?? entry.baseUpdatedAt,
       updatedAt: DateTime.now().toUtc(),
@@ -274,8 +415,12 @@ Future<JournalEntry> upsertRestoredEntry(JournalEntry entry) async {
           : EntrySyncStatus.pendingUpsert,
     );
     final saved = await _local.upsertEntry(updated);
+    await hydrateInlineImagesForEntry(saved);
     if (entry.userId != 'local-guest' && _supabase.isAvailable) {
       unawaited(syncAll(entry.userId));
+    }
+    if (onEntrySaved != null && entry.userId != 'local-guest') {
+      unawaited(onEntrySaved!(saved));
     }
     return saved;
   }
@@ -283,49 +428,56 @@ Future<JournalEntry> upsertRestoredEntry(JournalEntry entry) async {
   Future<JournalEntry> resolveConflictKeepRemote(JournalEntry entry) async {
     final remote = entry.remoteConflictVersion;
     if (remote == null) return resolveConflictKeepLocal(entry);
+    final existingImgs = await _local.getImagesForEntry(entry.id);
+    final healed = NotebookDocumentCodec.healToInFlowDocument(
+      remote.contentJson,
+      extraImages: existingImgs,
+    );
     final updated = entry.copyWith(
       title: remote.title,
-      contentJson: remote.contentJson,
-      plainText: remote.plainText,
+      contentJson: healed.contentJson,
+      plainText: remote.plainText.trim().isNotEmpty
+          ? remote.plainText
+          : healed.plainText,
       mood: remote.mood,
       clearMood: remote.mood == null,
+      showMarginLine: remote.showMarginLine,
+      tagIds: remote.tagIds.isNotEmpty ? remote.tagIds : entry.tagIds,
       updatedAt: remote.updatedAt,
       baseUpdatedAt: remote.updatedAt,
       clearConflict: true,
       syncStatus: EntrySyncStatus.synced,
     );
-    return _local.upsertEntry(updated);
+    final saved = await _local.upsertEntry(updated);
+    await hydrateInlineImagesForEntry(saved);
+    return saved;
   }
 
   Future<JournalEntry> resolveConflictMergeBoth(JournalEntry entry) async {
     final remote = entry.remoteConflictVersion;
     if (remote == null) return resolveConflictKeepLocal(entry);
 
-    final localDoc = NotebookDocumentCodec.decode(entry.contentJson);
-    final remoteDoc = NotebookDocumentCodec.decode(remote.contentJson);
-    final mergedOps = <dynamic>[
-      ...localDoc.deltaOps,
-      {'insert': '\n--- Recovered Version From Other Device ---\n'},
-      ...remoteDoc.deltaOps,
-    ];
-    final seenIds = localDoc.canvasImages.map((e) => e.imageId).toSet();
-    final mergedImages = [
-      ...localDoc.canvasImages,
-      ...remoteDoc.canvasImages.where((img) => !seenIds.contains(img.imageId)),
-    ];
+    final mergedDoc = NotebookDocumentCodec.mergeDocuments(
+      localJson: entry.contentJson,
+      remoteJson: remote.contentJson,
+    );
+    final existingImgs = await _local.getImagesForEntry(entry.id);
+    final healed = NotebookDocumentCodec.healToInFlowDocument(
+      mergedDoc.contentJson,
+      extraImages: existingImgs,
+    );
+
     final mergedTitle = entry.title.trim().isNotEmpty
         ? entry.title
         : remote.title;
-    final mergedPlain =
-        '${entry.plainText.trimRight()}\n\n--- Recovered Version From Other Device ---\n${remote.plainText.trimLeft()}';
+    final mergedTags = <String>{...entry.tagIds, ...remote.tagIds}.toList();
 
     final updated = entry.copyWith(
       title: mergedTitle,
-      contentJson: NotebookDocumentCodec.encode(
-        deltaOps: mergedOps,
-        canvasImages: mergedImages,
-      ),
-      plainText: mergedPlain,
+      contentJson: healed.contentJson,
+      plainText: healed.plainText,
+      mood: entry.mood ?? remote.mood,
+      tagIds: mergedTags,
       baseUpdatedAt: remote.updatedAt,
       updatedAt: DateTime.now().toUtc(),
       clearConflict: true,
@@ -334,8 +486,12 @@ Future<JournalEntry> upsertRestoredEntry(JournalEntry entry) async {
           : EntrySyncStatus.pendingUpsert,
     );
     final saved = await _local.upsertEntry(updated);
+    await hydrateInlineImagesForEntry(saved);
     if (entry.userId != 'local-guest' && _supabase.isAvailable) {
       unawaited(syncAll(entry.userId));
+    }
+    if (onEntrySaved != null && entry.userId != 'local-guest') {
+      unawaited(onEntrySaved!(saved));
     }
     return saved;
   }
@@ -677,22 +833,60 @@ Future<JournalEntry> upsertRestoredEntry(JournalEntry entry) async {
           final remoteTitle = (remoteRow['title'] as String?) ?? '';
           final remotePlain = (remoteRow['plain_text'] as String?) ?? '';
           final remoteMood = remoteRow['mood'] as String?;
+          final remoteMargin = (remoteRow['show_margin_line'] as bool?) ?? true;
 
-          final hasRemoteMovedForward = entry.baseUpdatedAt == null
-              ? (remoteRow['id'] != entry.id &&
-                  (remotePlain.trim().isNotEmpty || remoteTitle.trim().isNotEmpty))
-              : remoteUpdated.isAfter(entry.baseUpdatedAt!);
+          final outcome = SyncConflictHelper.evaluateMerge(
+            entryDateKey: entry.entryDateKey,
+            localTitle: entry.title,
+            localContentJson: entry.contentJson,
+            localPlainText: entry.plainText,
+            localMood: entry.mood,
+            localMargin: entry.showMarginLine,
+            localUpdatedAt: entry.updatedAt,
+            localBaseUpdatedAt: entry.baseUpdatedAt,
+            localHasPendingEdits: true,
+            remoteTitle: remoteTitle,
+            remoteContentJson: remoteContentJson,
+            remotePlainText: remotePlain,
+            remoteMood: remoteMood,
+            remoteMargin: remoteMargin,
+            remoteUpdatedAt: remoteUpdated,
+            flagDivergentWhenBothNonEmpty: entry.baseUpdatedAt == null &&
+                remoteRow['id'] != entry.id,
+          );
 
-          final contentDiffers =
-              remoteContentJson != entry.contentJson || remoteTitle != entry.title;
+          if (outcome == SyncMergeOutcome.adoptRemote ||
+              outcome == SyncMergeOutcome.identical) {
+            final healedRemote =
+                NotebookDocumentCodec.healToInFlowDocument(remoteContentJson);
+            await _local.upsertEntry(
+              entry.copyWith(
+                title: remoteTitle,
+                contentJson: healedRemote.contentJson,
+                plainText: remotePlain.trim().isNotEmpty
+                    ? remotePlain
+                    : healedRemote.plainText,
+                mood: remoteMood,
+                clearMood: remoteMood == null,
+                showMarginLine: remoteMargin,
+                updatedAt: remoteUpdated,
+                baseUpdatedAt: remoteUpdated,
+                clearConflict: true,
+                syncStatus: EntrySyncStatus.synced,
+              ),
+            );
+            pulled++;
+            continue;
+          }
 
-          if (hasRemoteMovedForward && contentDiffers) {
+          if (outcome == SyncMergeOutcome.conflict) {
             final conflictPayload = ConflictRemoteVersion(
               title: remoteTitle,
               contentJson: remoteContentJson,
               plainText: remotePlain,
               updatedAt: remoteUpdated,
               mood: remoteMood,
+              showMarginLine: remoteMargin,
             );
             await _local.upsertEntry(
               entry.copyWith(
@@ -755,7 +949,27 @@ Future<JournalEntry> upsertRestoredEntry(JournalEntry entry) async {
         if (localMatch != null &&
             (localMatch.syncStatus == EntrySyncStatus.pendingUpsert ||
                 localMatch.syncStatus == EntrySyncStatus.conflict)) {
-          continue; // Keep local unsynced/conflicted state intact.
+          final outcome = SyncConflictHelper.evaluateMerge(
+            entryDateKey: localMatch.entryDateKey,
+            localTitle: localMatch.title,
+            localContentJson: localMatch.contentJson,
+            localPlainText: localMatch.plainText,
+            localMood: localMatch.mood,
+            localMargin: localMatch.showMarginLine,
+            localUpdatedAt: localMatch.updatedAt,
+            localBaseUpdatedAt: localMatch.baseUpdatedAt,
+            localHasPendingEdits: true,
+            remoteTitle: remoteTitle,
+            remoteContentJson: remoteContentJson,
+            remotePlainText: remotePlain,
+            remoteMood: remoteMood,
+            remoteMargin: (row['show_margin_line'] as bool?) ?? true,
+            remoteUpdatedAt: remoteUpdated,
+          );
+          if (outcome != SyncMergeOutcome.adoptRemote &&
+              outcome != SyncMergeOutcome.identical) {
+            continue;
+          }
         }
 
         final remoteEntry = JournalEntry(

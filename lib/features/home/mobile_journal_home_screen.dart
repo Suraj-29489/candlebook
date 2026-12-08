@@ -29,16 +29,19 @@ class MobileJournalHomeScreen extends ConsumerWidget {
     final focusedMonth = ref.watch(focusedMonthProvider);
     final selectedDate = ref.watch(selectedDateProvider);
     final syncState = ref.watch(syncControllerProvider);
+    final driveState = ref.watch(googleDriveBackupProvider);
+    final isOnline = ref.watch(onlineStatusProvider);
     final entries = ref.watch(journalEntriesProvider).value ?? const <JournalEntry>[];
 
     final entriesByDateKey = {for (final e in entries) e.entryDateKey: e};
     final recentEntries = entries.take(5).toList();
-    final todayKey = JournalDateUtils.toDateKey(DateTime.now());
+    final todayIst = JournalDateUtils.todayIst();
+    final todayKey = JournalDateUtils.toDateKey(todayIst);
     final hasToday = entriesByDateKey.containsKey(todayKey);
 
-    final badgeState = syncState.isSyncing
+    final badgeState = (syncState.isSyncing || driveState.isBackingUp)
         ? SyncIndicatorState.syncing
-        : (user.isLocalOnly
+        : ((user.isLocalOnly || !isOnline)
             ? SyncIndicatorState.offlineDraft
             : SyncIndicatorState.synced);
 
@@ -69,7 +72,7 @@ class MobileJournalHomeScreen extends ConsumerWidget {
                         ),
                         const SizedBox(height: 2),
                         Text(
-                          JournalDateUtils.formatReadableDate(DateTime.now()),
+                          JournalDateUtils.formatReadableDate(todayIst),
                           style: AppTheme.sansStyle(
                             fontSize: 12.5,
                             color: AppColors.mutedInk,
@@ -95,7 +98,7 @@ class MobileJournalHomeScreen extends ConsumerWidget {
                 color: AppColors.deepBrown,
                 borderColor: AppColors.darkEspresso,
                 padding: const EdgeInsets.all(20),
-                onTap: () => _openEditor(context, ref, DateTime.now()),
+                onTap: () => _openEditor(context, ref, todayIst),
                 child: Row(
                   children: [
                     Expanded(

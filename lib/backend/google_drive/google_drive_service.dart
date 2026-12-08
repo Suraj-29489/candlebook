@@ -1,13 +1,15 @@
+import 'dart:async';
 import 'dart:convert';
 import 'dart:typed_data';
 import 'package:http/http.dart' as http;
 import 'package:uuid/uuid.dart';
+import 'package:candlebook/backend/google_drive/drive_txt_codec.dart';
 import 'package:candlebook/backend/google_drive/google_drive_auth_client.dart';
 import 'package:candlebook/backend/google_drive/google_drive_models.dart';
 import 'package:candlebook/backend/repositories/journal_repository.dart';
+import 'package:candlebook/backend/repositories/sync_conflict_helper.dart';
 import 'package:candlebook/core/utilities/chart_media_compressor.dart';
 import 'package:candlebook/core/utilities/date_utils.dart';
-import 'package:candlebook/features/journal_editor/models/canvas_image_item.dart';
 import 'package:candlebook/features/journal_editor/models/notebook_document_codec.dart';
 import 'package:candlebook/shared/models/journal_entry_model.dart';
 import 'package:candlebook/shared/models/journal_image_model.dart';
@@ -18,16 +20,84 @@ class _DriveFileRef {
     required this.id,
     required this.name,
     required this.mimeType,
+    this.modifiedTime,
   });
 
   final String id;
   final String name;
   final String mimeType;
+  final String? modifiedTime;
 }
 
-/// Optional user-controlled Google Drive backup, restore, and archive service.
-/// Stores structured JSON + cropped PNG screenshots in `Candlebook/<Year>/<YYYY-MM>/`
-/// using least-privilege `drive.file` scope.
+class _DriveDateIndexEntry {
+  _DriveDateIndexEntry({
+    this.txtFileId,
+    this.modifiedTime,
+    this.contentHash,
+    this.migratedFromLegacy = false,
+    Map<String, _DriveFileRef>? imageFiles,
+  }) : imageFiles = imageFiles ?? <String, _DriveFileRef>{};
+
+  String? txtFileId;
+  String? modifiedTime;
+  String? contentHash;
+  bool migratedFromLegacy;
+  final Map<String, _DriveFileRef> imageFiles;
+
+  Map<String, dynamic> toJson() => {
+        if (txtFileId != null) 'txtFileId': txtFileId,
+        if (modifiedTime != null) 'modifiedTime': modifiedTime,
+        if (contentHash != null) 'contentHash': contentHash,
+        'migratedFromLegacy': migratedFromLegacy,
+        'imageFiles': {
+          for (final e in imageFiles.entries)
+            e.key: {
+              'id': e.value.id,
+              'name': e.value.name,
+              if (e.value.modifiedTime != null)
+                'modifiedTime': e.value.modifiedTime,
+            },
+        },
+      };
+
+  static _DriveDateIndexEntry fromJson(Map<String, dynamic> map) {
+    final rawImgs = map['imageFiles'];
+    final imgs = <String, _DriveFileRef>{};
+    if (rawImgs is Map) {
+      rawImgs.forEach((k, v) {
+        if (v is Map && v['id'] is String && v['name'] is String) {
+          imgs[k.toString()] = _DriveFileRef(
+            id: v['id'] as String,
+            name: v['name'] as String,
+            mimeType: 'image/webp',
+            modifiedTime: v['modifiedTime'] as String?,
+          );
+        }
+      });
+    }
+    return _DriveDateIndexEntry(
+      txtFileId: map['txtFileId'] as String?,
+      modifiedTime: map['modifiedTime'] as String?,
+      contentHash: map['contentHash'] as String?,
+      migratedFromLegacy: map['migratedFromLegacy'] == true,
+      imageFiles: imgs,
+    );
+  }
+}
+
+/// Optional user-controlled Google Drive backup, incremental sync, and archive
+/// service.
+///
+/// Primary V2 Layout (fast incremental `.txt` + `.webp`):
+///   `Candlebook/entries/YYYY-MM-DD/entry.txt`
+///   `Candlebook/entries/YYYY-MM-DD/images/<id>.webp`
+///   `Candlebook/candlebook-index.v2.json`
+///
+/// Legacy V1 Compatibility (non-destructive reader & auto-migrator):
+///   `Candlebook/<YYYY>/<YYYY-MM>/<YYYY-MM-DD>/<YYYY-MM-DD>.candlebook.v1.json`
+///   `Candlebook/<YYYY>/<YYYY-MM>/<YYYY-MM-DD>.candlebook.v1.json`
+/// Legacy files are read seamlessly and migrated cleanly into V2 without ever
+/// deleting existing legacy backups.
 class GoogleDriveService {
   GoogleDriveService({
     GoogleDriveAuthGateway? authGateway,
@@ -41,17 +111,75 @@ class GoogleDriveService {
       'https://www.googleapis.com/upload/drive/v3/files';
   static const String _folderMimeType = 'application/vnd.google-apps.folder';
   static const String _rootFolderName = 'Candlebook';
+  static const String _entriesFolderName = 'entries';
+  static const String _entryTxtFilename = 'entry.txt';
+  static const String _indexV2Filename = 'candlebook-index.v2.json';
+  static const String _legacyManifestFilename = 'candlebook-manifest.v1.json';
+  static const String _localIndexPrefPrefix = 'gdrive_index_cache_v2_';
 
   final GoogleDriveAuthGateway _auth;
   final http.Client _http;
   final _uuid = const Uuid();
 
+  String? _cachedRootId;
+  String? _cachedEntriesId;
+  final Map<String, String> _cachedDateFolderIds = {};
+  final Map<String, String> _cachedDateImagesFolderIds = {};
+  final Map<String, _DriveFileRef> _cachedFileByParentAndName = {};
+  final Map<String, _DriveDateIndexEntry> _indexByDate = {};
+  final Set<String> _deletedEntryIdsCache = {};
+  final Set<String> _deletedImageIdsCache = {};
+  bool _indexLoadedFromDrive = false;
+
   Future<GoogleDriveAccountInfo> connect() => _auth.connectInteractive();
 
-  Future<void> disconnect() => _auth.disconnect();
+  Future<void> disconnect() async {
+    _clearCaches();
+    await _auth.disconnect();
+  }
+
+  void _clearCaches() {
+    _cachedRootId = null;
+    _cachedEntriesId = null;
+    _cachedDateFolderIds.clear();
+    _cachedDateImagesFolderIds.clear();
+    _cachedFileByParentAndName.clear();
+    _indexByDate.clear();
+    _deletedEntryIdsCache.clear();
+    _deletedImageIdsCache.clear();
+    _indexLoadedFromDrive = false;
+  }
 
   // --------------------------------------------------------------------------
-  // Backup to Google Drive
+  // Bounded Parallel Execution Helper
+  // --------------------------------------------------------------------------
+
+  Future<List<R>> _runBounded<T, R>(
+    Iterable<T> items, {
+    int concurrency = 4,
+    required Future<R> Function(T item) task,
+  }) async {
+    final list = items.toList();
+    if (list.isEmpty) return <R>[];
+    final results = List<R?>.filled(list.length, null);
+    var nextIdx = 0;
+
+    Future<void> worker() async {
+      while (true) {
+        final i = nextIdx;
+        if (i >= list.length) return;
+        nextIdx++;
+        results[i] = await task(list[i]);
+      }
+    }
+
+    final workerCount = list.length < concurrency ? list.length : concurrency;
+    await Future.wait(List.generate(workerCount, (_) => worker()));
+    return results.cast<R>();
+  }
+
+  // --------------------------------------------------------------------------
+  // Fast Incremental Backup to Google Drive (`entries/YYYY-MM-DD/entry.txt` + `.webp`)
   // --------------------------------------------------------------------------
 
   Future<DriveBackupSummary> backupEntries({
@@ -59,6 +187,7 @@ class GoogleDriveService {
     required String userId,
     List<JournalEntry>? subset,
     bool interactiveAuthIfNeeded = false,
+    bool forceUploadUnchanged = false,
     void Function(int completed, int total)? onProgress,
   }) async {
     final token = await _auth.obtainAccessToken(
@@ -67,166 +196,248 @@ class GoogleDriveService {
 
     await repo.hydrateMissingInlineImages(userId);
     final allTags = await repo.getAllTags(userId);
-    final tagById = {for (final t in allTags) t.id: t};
-    final activeEntries =
-        (subset ?? await repo.getAllEntries(userId)).where((e) => !e.isDeleted).toList();
+    final allEntries = await repo.getAllEntries(userId);
+    final activeEntries = (subset ?? allEntries)
+        .where((e) => !e.isDeleted)
+        .toList();
     final totalCount = activeEntries.length;
     onProgress?.call(0, totalCount);
 
-    final rootId = await _findOrCreateFolder(
+    final rootId = _cachedRootId ??= await _findOrCreateFolder(
       token: token,
       name: _rootFolderName,
     );
+    final entriesId = _cachedEntriesId ??= await _findOrCreateFolder(
+      token: token,
+      name: _entriesFolderName,
+      parentId: rootId,
+    );
 
-    final yearFolderCache = <String, String>{};
-    final monthFolderCache = <String, String>{};
-    final dateFolderCache = <String, String>{};
-    final imagesFolderCache = <String, String>{};
-
-    var uploadedEntryCount = 0;
-    var uploadedImageCount = 0;
-
-    for (final entry in activeEntries) {
-      final year = entry.entryDateKey.substring(0, 4);
-      final month = entry.entryDateKey.substring(0, 7);
-
-      final yearId = yearFolderCache[year] ??= await _findOrCreateFolder(
+    if (!_indexLoadedFromDrive) {
+      await _loadIndexFromDriveOrCache(
         token: token,
-        name: year,
-        parentId: rootId,
+        rootId: rootId,
+        repo: repo,
+        userId: userId,
       );
-      final monthId = monthFolderCache[month] ??= await _findOrCreateFolder(
-        token: token,
-        name: month,
-        parentId: yearId,
-      );
-      final dateId = dateFolderCache[entry.entryDateKey] ??=
-          await _findOrCreateFolder(
-        token: token,
-        name: entry.entryDateKey,
-        parentId: monthId,
-      );
-
-      final resolvedTags = entry.tagIds
-          .map((id) => tagById[id])
-          .whereType<JournalTag>()
-          .toList();
-
-      final byEntryImages = await repo.getImagesForEntry(entry.id);
-      final seenImgIds = byEntryImages.map((i) => i.id).toSet();
-      final entryImages = <JournalImageRecord>[...byEntryImages];
-      final decodedEntry = NotebookDocumentCodec.decode(entry.contentJson);
-      for (final ci in decodedEntry.canvasImages) {
-        if (seenImgIds.add(ci.imageId)) {
-          final byId = await repo.getImageById(ci.imageId);
-          if (byId != null && byId.deletedAt == null) {
-            entryImages.add(byId);
-          }
-        }
-      }
-      for (final ii in NotebookDocumentCodec.extractInlineImages(
-        decodedEntry.deltaOps,
-      )) {
-        if (seenImgIds.add(ii.imageId)) {
-          final byId = await repo.getImageById(ii.imageId);
-          if (byId != null && byId.deletedAt == null) {
-            entryImages.add(byId);
-          } else if (ii.bytes != null && ii.bytes!.isNotEmpty) {
-            entryImages.add(
-              JournalImageRecord(
-                id: ii.imageId,
-                userId: userId,
-                entryId: entry.id,
-                storagePath: '$userId/${entry.id}/${ii.imageId}.${ii.extension}',
-                localBytes: ii.bytes,
-                originalFilename: 'inline_chart.${ii.extension}',
-                width: 0,
-                height: 0,
-                displayWidth: 420.0,
-                uploadStatus: ImageUploadStatus.pendingUpload,
-                createdAt: entry.createdAt,
-              ),
-            );
-          }
-        }
-      }
-      final hydratedImages = <JournalImageRecord>[];
-      if (entryImages.isNotEmpty) {
-        final imagesFolderId = imagesFolderCache[entry.entryDateKey] ??=
-            await _findOrCreateFolder(
-          token: token,
-          name: 'images',
-          parentId: dateId,
-        );
-
-        for (final img in entryImages) {
-          final bytes = await repo.resolveImageBytes(img);
-          if (bytes == null || bytes.isEmpty) {
-            hydratedImages.add(img);
-            continue;
-          }
-          final fmt = ChartMediaCompressor.detectImageFormat(bytes);
-          await _upsertMultipartFile(
-            token: token,
-            name: '${img.id}.${fmt.extension}',
-            parentId: imagesFolderId,
-            mimeType: fmt.mimeType,
-            bytes: bytes,
-          );
-          final uploadedImg = img.copyWith(
-            entryId: entry.id,
-            storagePath: '$userId/${entry.id}/${img.id}.${fmt.extension}',
-            localBytes: bytes,
-            uploadStatus: ImageUploadStatus.uploaded,
-            clearError: true,
-          );
-          await repo.upsertRestoredImage(uploadedImg);
-          hydratedImages.add(uploadedImg);
-          uploadedImageCount++;
-        }
-      }
-
-      final jsonContent = CandlebookBackupCodec.encodeSingleEntry(
-        entry: entry,
-        resolvedTags: resolvedTags,
-        images: hydratedImages.isEmpty ? entryImages : hydratedImages,
-      );
-
-      await _upsertMultipartFile(
-        token: token,
-        name: '${entry.entryDateKey}.candlebook.v1.json',
-        parentId: dateId,
-        mimeType: 'application/json',
-        bytes: Uint8List.fromList(utf8.encode(jsonContent)),
-      );
-      if (entry.syncStatus == EntrySyncStatus.pendingUpsert) {
-        await repo.upsertRestoredEntry(
-          entry.copyWith(
-            baseUpdatedAt: entry.updatedAt,
-            syncStatus: EntrySyncStatus.synced,
-            clearConflict: true,
-          ),
-        );
-      }
-      uploadedEntryCount++;
-      onProgress?.call(uploadedEntryCount, totalCount);
     }
 
-    final completedAt = DateTime.now().toUtc();
-    final manifestJson = const JsonEncoder.withIndent('  ').convert({
-      'formatVersion': CandlebookBackupCodec.formatVersion,
-      'app': 'candlebook',
-      'lastBackupAt': completedAt.toIso8601String(),
-      'backedUpEntryCount': uploadedEntryCount,
-      'uploadedImageCount': uploadedImageCount,
-    });
+    // Warm date folder cache in one API call so single/batch pushes stay instant.
+    if (_cachedDateFolderIds.isEmpty) {
+      final existingDateFolders = await _listChildren(
+        token: token,
+        parentId: entriesId,
+        mimeTypeFilter: _folderMimeType,
+      );
+      for (final f in existingDateFolders) {
+        if (RegExp(r'^\d{4}-\d{2}-\d{2}$').hasMatch(f.name)) {
+          _cachedDateFolderIds[f.name] = f.id;
+        }
+      }
+    }
 
-    await _upsertMultipartFile(
+    var completedCount = 0;
+    var uploadedEntryCount = 0;
+    var uploadedImageCount = 0;
+    final deletedImageIds = <String>{..._deletedImageIdsCache};
+
+    // Keep entries from modifying shared index concurrently cleanly
+    await _runBounded(
+      activeEntries,
+      concurrency: subset != null && subset.length <= 2 ? 2 : 4,
+      task: (entry) async {
+        final existingImgs = await repo.getImagesForEntry(entry.id);
+        final healedDoc = NotebookDocumentCodec.healToInFlowDocument(
+          entry.contentJson,
+          extraImages: existingImgs,
+          deletedImageIds: deletedImageIds,
+        );
+        final healedEntry = healedDoc.changed
+            ? entry.copyWith(
+                contentJson: healedDoc.contentJson,
+                plainText: entry.plainText.trim().isNotEmpty
+                    ? entry.plainText
+                    : healedDoc.plainText,
+              )
+            : entry;
+
+        if (healedDoc.changed) {
+          await repo.upsertRestoredEntry(healedEntry);
+        }
+
+        final entryHash = SyncConflictHelper.computeContentHash(
+          entryDateKey: healedEntry.entryDateKey,
+          title: healedEntry.title,
+          contentJson: healedEntry.contentJson,
+          plainText: healedEntry.plainText,
+          mood: healedEntry.mood,
+          showMarginLine: healedEntry.showMarginLine,
+        );
+
+        final entryImages = await _collectEntryImages(
+          repo: repo,
+          userId: userId,
+          entry: healedEntry,
+        );
+
+        final idxEntry = _indexByDate.putIfAbsent(
+          healedEntry.entryDateKey,
+          () => _DriveDateIndexEntry(),
+        );
+
+        // Incremental skip when backing up everything and nothing changed on Drive
+        final allImagesPresentOnDrive = entryImages.every((im) {
+          final remoteImg = idxEntry.imageFiles[im.id];
+          return remoteImg != null &&
+              (remoteImg.name.toLowerCase().endsWith('.webp') ||
+                  im.uploadStatus == ImageUploadStatus.uploaded);
+        });
+        if (subset == null &&
+            !forceUploadUnchanged &&
+            idxEntry.txtFileId != null &&
+            idxEntry.contentHash == entryHash &&
+            allImagesPresentOnDrive) {
+          completedCount++;
+          onProgress?.call(completedCount, totalCount);
+          return;
+        }
+
+        final dateFolderId = _cachedDateFolderIds[healedEntry.entryDateKey] ??=
+            await _findOrCreateFolder(
+          token: token,
+          name: healedEntry.entryDateKey,
+          parentId: entriesId,
+        );
+
+        final hydratedRefs = <DriveTxtImageRef>[];
+        if (entryImages.isNotEmpty) {
+          final imagesFolderId =
+              _cachedDateImagesFolderIds[healedEntry.entryDateKey] ??=
+                  await _findOrCreateFolder(
+            token: token,
+            name: 'images',
+            parentId: dateFolderId,
+          );
+
+          // Ensure existing remote image list for this date is warm before skipping
+          if (idxEntry.imageFiles.isEmpty) {
+            final existingRemoteImgs = await _listChildren(
+              token: token,
+              parentId: imagesFolderId,
+            );
+            for (final rf in existingRemoteImgs) {
+              final dot = rf.name.lastIndexOf('.');
+              if (dot > 0) {
+                idxEntry.imageFiles[rf.name.substring(0, dot)] = rf;
+              }
+              _cachedFileByParentAndName['$imagesFolderId/${rf.name}'] = rf;
+            }
+          }
+
+          await _runBounded(
+            entryImages,
+            concurrency: 4,
+            task: (img) async {
+              final existingRemote = idxEntry.imageFiles[img.id];
+              final rawBytes = await repo.resolveImageBytes(img);
+              if (rawBytes == null || rawBytes.isEmpty) return;
+
+              final webpBytes = await ChartMediaCompressor.compressChartScreenshot(
+                rawBytes,
+                maxDimension: ChartMediaCompressor.defaultMaxDimension,
+                quality: ChartMediaCompressor.defaultWebpQuality,
+                skipIfAlreadyCompactWebp: true,
+              );
+              final fmt = ChartMediaCompressor.detectImageFormat(webpBytes);
+              final driveFileName = '${img.id}.${fmt.extension}';
+
+              final alreadyRemoteMatch = existingRemote != null &&
+                  existingRemote.name == driveFileName &&
+                  (ChartMediaCompressor.isWebp(webpBytes) ||
+                      img.uploadStatus == ImageUploadStatus.uploaded) &&
+                  !forceUploadUnchanged;
+
+              if (!alreadyRemoteMatch) {
+                final uploadedRef = await _upsertMultipartFile(
+                  token: token,
+                  name: driveFileName,
+                  parentId: imagesFolderId,
+                  mimeType: fmt.mimeType,
+                  bytes: webpBytes,
+                  knownFileId: existingRemote?.id,
+                );
+                idxEntry.imageFiles[img.id] = uploadedRef;
+                uploadedImageCount++;
+              }
+
+              final dims = ChartMediaCompressor.detectImageDimensions(webpBytes);
+              final uploadedImg = img.copyWith(
+                entryId: healedEntry.id,
+                storagePath: '$userId/${healedEntry.id}/${img.id}.${fmt.extension}',
+                localBytes: webpBytes,
+                width: dims?.width ?? img.width,
+                height: dims?.height ?? img.height,
+                uploadStatus: ImageUploadStatus.uploaded,
+                clearError: true,
+              );
+              await repo.upsertRestoredImage(uploadedImg);
+              final w = uploadedImg.displayWidth ?? 360.0;
+              hydratedRefs.add(
+                DriveTxtImageRef(
+                  id: uploadedImg.id,
+                  path: 'images/${uploadedImg.id}.${fmt.extension}',
+                  preset: NotebookDocumentCodec.sizePresetFromWidth(w),
+                  width: w,
+                ),
+              );
+            },
+          );
+        }
+
+        final txtContent = DriveTxtCodec.serializeEntry(
+          healedEntry,
+          extraImages: hydratedRefs,
+        );
+        final txtRef = await _upsertMultipartFile(
+          token: token,
+          name: _entryTxtFilename,
+          parentId: dateFolderId,
+          mimeType: 'text/plain; charset=utf-8',
+          bytes: Uint8List.fromList(utf8.encode(txtContent)),
+          knownFileId: idxEntry.txtFileId,
+        );
+
+        idxEntry.txtFileId = txtRef.id;
+        idxEntry.modifiedTime = txtRef.modifiedTime;
+        idxEntry.contentHash = entryHash;
+
+        // Mark local synced baseline cleanly
+        if (healedEntry.syncStatus == EntrySyncStatus.pendingUpsert) {
+          await repo.upsertRestoredEntry(
+            healedEntry.copyWith(
+              baseUpdatedAt: healedEntry.updatedAt,
+              syncStatus: EntrySyncStatus.synced,
+              clearConflict: true,
+            ),
+          );
+        }
+
+        uploadedEntryCount++;
+        completedCount++;
+        onProgress?.call(completedCount, totalCount);
+      },
+    );
+
+    final completedAt = DateTime.now().toUtc();
+    await _saveIndexToDriveAndCache(
       token: token,
-      name: 'candlebook-manifest.v1.json',
-      parentId: rootId,
-      mimeType: 'application/json',
-      bytes: Uint8List.fromList(utf8.encode(manifestJson)),
+      rootId: rootId,
+      repo: repo,
+      userId: userId,
+      tags: allTags,
+      deletedEntryIds: _deletedEntryIdsCache.toList(),
+      deletedImageIds: _deletedImageIdsCache.toList(),
+      completedAt: completedAt,
     );
 
     return DriveBackupSummary(
@@ -237,7 +448,7 @@ class GoogleDriveService {
   }
 
   // --------------------------------------------------------------------------
-  // Non-Destructive Restore from Google Drive
+  // Non-Destructive Incremental Restore + Legacy Auto-Migrator
   // --------------------------------------------------------------------------
 
   Future<DriveRestoreSummary> restoreFromDrive({
@@ -246,10 +457,14 @@ class GoogleDriveService {
     RestoreConflictStrategy strategy = RestoreConflictStrategy.skipExisting,
     bool updateIfRemoteNewer = false,
     bool interactiveAuthIfNeeded = true,
+    bool autoMigrateLegacy = true,
   }) async {
     final token = await _auth.obtainAccessToken(
       interactive: interactiveAuthIfNeeded,
     );
+
+    // Clear stale local-v1 conflicts first (empty vs content, etc.)
+    await repo.autoHealEntriesAndConflicts(userId);
 
     final rootFolder = await _findChildByName(
       token: token,
@@ -264,6 +479,7 @@ class GoogleDriveService {
         markedForReview: 0,
       );
     }
+    _cachedRootId = rootFolder.id;
 
     var restoredEntries = 0;
     var restoredImages = 0;
@@ -271,19 +487,80 @@ class GoogleDriveService {
     var markedForReview = 0;
 
     final deletedImageIds = <String>{};
-    final manifestFile = await _findChildByName(
+    final deletedEntryIds = <String>{};
+    final remoteTags = <BackedUpTag>[];
+
+    // Load cached local index first, then inspect root children in one pass
+    await _loadLocalIndexPref(repo: repo, userId: userId);
+    final rootChildren = await _listChildren(
       token: token,
-      name: 'candlebook-manifest.v1.json',
       parentId: rootFolder.id,
     );
-    if (manifestFile != null) {
+
+    _DriveFileRef? indexV2File;
+    _DriveFileRef? manifestV1File;
+    _DriveFileRef? entriesFolder;
+    _DriveFileRef? legacyImagesFolder;
+    final legacyYearFolders = <_DriveFileRef>[];
+
+    for (final child in rootChildren) {
+      _cachedFileByParentAndName['${rootFolder.id}/${child.name}'] = child;
+      if (child.mimeType == _folderMimeType) {
+        if (child.name == _entriesFolderName) {
+          entriesFolder = child;
+          _cachedEntriesId = child.id;
+        } else if (child.name == 'images') {
+          legacyImagesFolder = child;
+        } else if (RegExp(r'^\d{4}$').hasMatch(child.name)) {
+          legacyYearFolders.add(child);
+        }
+      } else if (child.name == _indexV2Filename) {
+        indexV2File = child;
+      } else if (child.name == _legacyManifestFilename) {
+        manifestV1File = child;
+      }
+    }
+
+    if (indexV2File != null) {
+      try {
+        final rawIdx = await _downloadTextFile(token: token, fileId: indexV2File.id);
+        final decoded = jsonDecode(rawIdx);
+        if (decoded is Map<String, dynamic>) {
+          _mergeDecodedIndex(decoded, remoteTags, deletedEntryIds, deletedImageIds);
+          _indexLoadedFromDrive = true;
+        }
+      } catch (_) {}
+    }
+
+    if (manifestV1File != null) {
       try {
         final rawManifest =
-            await _downloadTextFile(token: token, fileId: manifestFile.id);
+            await _downloadTextFile(token: token, fileId: manifestV1File.id);
         final decodedManifest = jsonDecode(rawManifest);
-        if (decodedManifest is Map && decodedManifest['deletedImageIds'] is List) {
-          for (final id in decodedManifest['deletedImageIds'] as List) {
-            deletedImageIds.add(id.toString());
+        if (decodedManifest is Map) {
+          if (decodedManifest['deletedImageIds'] is List) {
+            for (final id in decodedManifest['deletedImageIds'] as List) {
+              deletedImageIds.add(id.toString());
+            }
+          }
+          if (decodedManifest['deletedEntryIds'] is List) {
+            for (final id in decodedManifest['deletedEntryIds'] as List) {
+              deletedEntryIds.add(id.toString());
+            }
+          }
+          if (decodedManifest['tags'] is List) {
+            for (final rt in decodedManifest['tags'] as List) {
+              if (rt is Map && rt['name'] is String) {
+                remoteTags.add(
+                  BackedUpTag(
+                    id: (rt['id'] as String?) ?? rt['name'].toString(),
+                    name: rt['name'] as String,
+                    colorHex:
+                        (rt['colorHex'] ?? rt['color'] ?? '#704628').toString(),
+                  ),
+                );
+              }
+            }
           }
         }
       } catch (_) {}
@@ -291,104 +568,313 @@ class GoogleDriveService {
 
     final remoteImageMap = <String, _DriveFileRef>{};
     final dateImageRefsByDate = <String, List<_DriveFileRef>>{};
-    final rootImagesFolder = await _findChildByName(
-      token: token,
-      name: 'images',
-      parentId: rootFolder.id,
-      mimeType: _folderMimeType,
-    );
-    if (rootImagesFolder != null) {
-      final rootImages = await _listChildren(
+    final v2DatesPresent = <String>{};
+    final parsedByDate = <String, ParsedEntryBackup>{};
+    final localEntries = await repo.getAllEntries(userId);
+    final localByDate = {for (final e in localEntries) e.entryDateKey: e};
+    final allLocalImages = await repo.getAllImages(userId);
+    final localImageIdsWithBytes = <String>{
+      for (final im in allLocalImages)
+        if (im.deletedAt == null &&
+            ((im.localBytes != null && im.localBytes!.isNotEmpty) ||
+                im.storagePath.startsWith('disk:')))
+          im.id,
+    };
+
+    if (legacyImagesFolder != null) {
+      final rootImgs = await _listChildren(
         token: token,
-        parentId: rootImagesFolder.id,
+        parentId: legacyImagesFolder.id,
       );
-      for (final rf in rootImages) {
+      for (final rf in rootImgs) {
         remoteImageMap[rf.name] = rf;
       }
     }
 
-    final parsedByDate = <String, ParsedEntryBackup>{};
-
-    final yearFolders = await _listChildren(
-      token: token,
-      parentId: rootFolder.id,
-      mimeTypeFilter: _folderMimeType,
-    );
-
-    for (final yearFolder in yearFolders) {
-      final monthFolders = await _listChildren(
+    // 1. Scan fast V2 structure: Candlebook/entries/YYYY-MM-DD/entry.txt + images/*.webp
+    if (entriesFolder != null) {
+      final dateFolders = await _listChildren(
         token: token,
-        parentId: yearFolder.id,
+        parentId: entriesFolder.id,
         mimeTypeFilter: _folderMimeType,
       );
 
-      for (final monthFolder in monthFolders) {
-        final children = await _listChildren(
-          token: token,
-          parentId: monthFolder.id,
-        );
+      final v2Targets = dateFolders
+          .where((df) => RegExp(r'^\d{4}-\d{2}-\d{2}$').hasMatch(df.name))
+          .toList();
 
-        final monthImagesFolder = children
-            .where(
-              (c) => c.mimeType == _folderMimeType && c.name == 'images',
-            )
-            .firstOrNull;
-        if (monthImagesFolder != null) {
-          final remoteImageFiles = await _listChildren(
-            token: token,
-            parentId: monthImagesFolder.id,
-          );
-          for (final rf in remoteImageFiles) {
-            remoteImageMap.putIfAbsent(rf.name, () => rf);
-          }
-        }
+      for (final df in v2Targets) {
+        _cachedDateFolderIds[df.name] = df.id;
+      }
 
-        // Date-wise subfolders: Candlebook/<YYYY>/<YYYY-MM>/<YYYY-MM-DD>/
-        final dateFolders = children.where(
-          (c) =>
-              c.mimeType == _folderMimeType &&
-              RegExp(r'^\d{4}-\d{2}-\d{2}$').hasMatch(c.name),
-        );
-        for (final dateFolder in dateFolders) {
+      await _runBounded(
+        v2Targets,
+        concurrency: 5,
+        task: (dateFolder) async {
+          final dateKey = dateFolder.name;
           final dateChildren = await _listChildren(
             token: token,
             parentId: dateFolder.id,
           );
-          final dateImagesFolder = dateChildren
-              .where(
-                (c) => c.mimeType == _folderMimeType && c.name == 'images',
-              )
-              .firstOrNull;
-          if (dateImagesFolder != null) {
-            final dateImageFiles = await _listChildren(
-              token: token,
-              parentId: dateImagesFolder.id,
-            );
-            for (final rf in dateImageFiles) {
-              remoteImageMap[rf.name] = rf;
-              if (RegExp(r'\.(webp|png|jpe?g)$', caseSensitive: false)
-                  .hasMatch(rf.name)) {
-                dateImageRefsByDate
-                    .putIfAbsent(dateFolder.name, () => [])
-                    .add(rf);
-              }
-            }
-          }
+          _DriveFileRef? txtFile;
+          _DriveFileRef? imgSubfolder;
+
           for (final dc in dateChildren) {
-            if (dc.mimeType != _folderMimeType &&
+            _cachedFileByParentAndName['${dateFolder.id}/${dc.name}'] = dc;
+            if (dc.mimeType == _folderMimeType && dc.name == 'images') {
+              imgSubfolder = dc;
+              _cachedDateImagesFolderIds[dateKey] = dc.id;
+            } else if (dc.mimeType != _folderMimeType &&
+                dc.name == _entryTxtFilename) {
+              txtFile = dc;
+            } else if (dc.mimeType != _folderMimeType &&
                 RegExp(r'\.(webp|png|jpe?g)$', caseSensitive: false)
                     .hasMatch(dc.name)) {
               remoteImageMap[dc.name] = dc;
-              dateImageRefsByDate
-                  .putIfAbsent(dateFolder.name, () => [])
-                  .add(dc);
+              dateImageRefsByDate.putIfAbsent(dateKey, () => []).add(dc);
             }
           }
-          for (final file in dateChildren.where(
+
+          if (imgSubfolder != null) {
+            final imgFiles = await _listChildren(
+              token: token,
+              parentId: imgSubfolder.id,
+            );
+            final idxEntry = _indexByDate.putIfAbsent(
+              dateKey,
+              () => _DriveDateIndexEntry(),
+            );
+            for (final rf in imgFiles) {
+              _cachedFileByParentAndName['${imgSubfolder.id}/${rf.name}'] = rf;
+              remoteImageMap[rf.name] = rf;
+              final dot = rf.name.lastIndexOf('.');
+              if (dot > 0) {
+                idxEntry.imageFiles[rf.name.substring(0, dot)] = rf;
+              }
+              if (RegExp(r'\.(webp|png|jpe?g)$', caseSensitive: false)
+                  .hasMatch(rf.name)) {
+                dateImageRefsByDate.putIfAbsent(dateKey, () => []).add(rf);
+              }
+            }
+          }
+
+          if (txtFile != null) {
+            v2DatesPresent.add(dateKey);
+            final idxEntry = _indexByDate.putIfAbsent(
+              dateKey,
+              () => _DriveDateIndexEntry(),
+            );
+            final localMatch = localByDate[dateKey];
+            final sameModifiedTime = idxEntry.modifiedTime != null &&
+                txtFile.modifiedTime != null &&
+                idxEntry.modifiedTime == txtFile.modifiedTime;
+            final localImageIds = localMatch != null
+                ? NotebookDocumentCodec.extractAllImageIds(localMatch.contentJson)
+                : const <String>[];
+            final hasAllImagesLocally = localImageIds.every(
+              (id) => localImageIdsWithBytes.contains(id) ||
+                  deletedImageIds.contains(id),
+            );
+            final dateFolderHasMissingLocalImgs =
+                (dateImageRefsByDate[dateKey] ?? const []).any((rf) {
+              final dot = rf.name.lastIndexOf('.');
+              if (dot <= 0) return false;
+              final id = rf.name.substring(0, dot);
+              return !deletedImageIds.contains(id) &&
+                  !localImageIdsWithBytes.contains(id);
+            });
+
+            // Fast incremental skip if local matches unmodified Drive file
+            final localMatchHash = localMatch == null
+                ? null
+                : SyncConflictHelper.computeContentHash(
+                    entryDateKey: localMatch.entryDateKey,
+                    title: localMatch.title,
+                    contentJson: localMatch.contentJson,
+                    plainText: localMatch.plainText,
+                    mood: localMatch.mood,
+                    showMarginLine: localMatch.showMarginLine,
+                  );
+            final hasLocalUnpushedEdits = localMatch != null &&
+                (localMatch.syncStatus != EntrySyncStatus.synced ||
+                    localMatch.baseUpdatedAt == null ||
+                    localMatch.updatedAt.isAfter(localMatch.baseUpdatedAt!) ||
+                    (idxEntry.contentHash != null &&
+                        idxEntry.contentHash != localMatchHash));
+            if (strategy == RestoreConflictStrategy.skipExisting &&
+                sameModifiedTime &&
+                localMatch != null &&
+                !hasLocalUnpushedEdits &&
+                !localMatch.hasConflict &&
+                hasAllImagesLocally &&
+                !dateFolderHasMissingLocalImgs) {
+              skippedExisting++;
+              return;
+            }
+
+            idxEntry.txtFileId = txtFile.id;
+            idxEntry.modifiedTime = txtFile.modifiedTime;
+
+            final rawTxt = await _downloadTextFile(
+              token: token,
+              fileId: txtFile.id,
+            );
+            final fallbackTs = txtFile.modifiedTime != null
+                ? DateTime.tryParse(txtFile.modifiedTime!)?.toUtc()
+                : null;
+            final parsedTxt = DriveTxtCodec.parseEntry(
+              rawTxt,
+              fallbackDateKey: dateKey,
+              fallbackModifiedUtc: fallbackTs,
+            );
+            if (parsedTxt != null) {
+              idxEntry.contentHash = parsedTxt.contentHash;
+              parsedByDate[parsedTxt.entryDateKey] = ParsedEntryBackup(
+                entryDateKey: parsedTxt.entryDateKey,
+                title: parsedTxt.title,
+                contentJson: parsedTxt.contentJson,
+                plainText: parsedTxt.plainText,
+                mood: parsedTxt.mood,
+                showMarginLine: parsedTxt.showMarginLine,
+                createdAt: parsedTxt.createdAtUtc,
+                updatedAt: parsedTxt.updatedAtUtc,
+                tags: const [],
+                tagIds: parsedTxt.tagIds,
+                contentHash: parsedTxt.contentHash,
+                images: parsedTxt.images
+                    .map(
+                      (im) => BackedUpImageMeta(
+                        id: im.id,
+                        driveFileName: '${im.id}.webp',
+                        originalFilename: '${im.id}.webp',
+                        width: 0,
+                        height: 0,
+                        displayWidth: im.width,
+                      ),
+                    )
+                    .toList(),
+              );
+            }
+          }
+        },
+      );
+    }
+
+    // 2. Non-destructive Legacy Reader: Candlebook/<YYYY>/<YYYY-MM>/<YYYY-MM-DD>/
+    // Scans legacy year folders in parallel so existing Dec 4 / Dec 7 / Dec 8
+    // backups are ALWAYS found and seamlessly migrated into V2.
+    if (legacyYearFolders.isNotEmpty) {
+      final monthFolders = <_DriveFileRef>[];
+      await _runBounded(
+        legacyYearFolders,
+        concurrency: 4,
+        task: (yf) async {
+          final months = await _listChildren(
+            token: token,
+            parentId: yf.id,
+            mimeTypeFilter: _folderMimeType,
+          );
+          monthFolders.addAll(months);
+        },
+      );
+
+      await _runBounded(
+        monthFolders,
+        concurrency: 5,
+        task: (monthFolder) async {
+          final children = await _listChildren(
+            token: token,
+            parentId: monthFolder.id,
+          );
+
+          final monthImagesFolder = children
+              .where((c) => c.mimeType == _folderMimeType && c.name == 'images')
+              .firstOrNull;
+          if (monthImagesFolder != null) {
+            final remoteImageFiles = await _listChildren(
+              token: token,
+              parentId: monthImagesFolder.id,
+            );
+            for (final rf in remoteImageFiles) {
+              remoteImageMap.putIfAbsent(rf.name, () => rf);
+            }
+          }
+
+          final dateFolders = children.where(
+            (c) =>
+                c.mimeType == _folderMimeType &&
+                RegExp(r'^\d{4}-\d{2}-\d{2}$').hasMatch(c.name),
+          );
+
+          for (final dateFolder in dateFolders) {
+            final dateKey = dateFolder.name;
+            // Skip downloading already-migrated unchanged legacy dates if V2 exists
+            final idxEntry = _indexByDate[dateKey];
+            if (v2DatesPresent.contains(dateKey) &&
+                idxEntry?.migratedFromLegacy == true) {
+              continue;
+            }
+
+            final dateChildren = await _listChildren(
+              token: token,
+              parentId: dateFolder.id,
+            );
+            final dateImagesFolder = dateChildren
+                .where(
+                  (c) => c.mimeType == _folderMimeType && c.name == 'images',
+                )
+                .firstOrNull;
+            if (dateImagesFolder != null) {
+              final dateImageFiles = await _listChildren(
+                token: token,
+                parentId: dateImagesFolder.id,
+              );
+              for (final rf in dateImageFiles) {
+                remoteImageMap.putIfAbsent(rf.name, () => rf);
+                if (RegExp(r'\.(webp|png|jpe?g)$', caseSensitive: false)
+                    .hasMatch(rf.name)) {
+                  dateImageRefsByDate
+                      .putIfAbsent(dateKey, () => [])
+                      .add(rf);
+                }
+              }
+            }
+            for (final dc in dateChildren) {
+              if (dc.mimeType != _folderMimeType &&
+                  RegExp(r'\.(webp|png|jpe?g)$', caseSensitive: false)
+                      .hasMatch(dc.name)) {
+                remoteImageMap.putIfAbsent(dc.name, () => dc);
+                dateImageRefsByDate.putIfAbsent(dateKey, () => []).add(dc);
+              }
+            }
+
+            for (final file in dateChildren.where(
+              (c) =>
+                  c.mimeType != _folderMimeType &&
+                  c.name.endsWith('.candlebook.v1.json'),
+            )) {
+              final rawJson =
+                  await _downloadTextFile(token: token, fileId: file.id);
+              final parsed = CandlebookBackupCodec.parseSingleEntry(rawJson);
+              final existingParsed = parsedByDate[parsed.entryDateKey];
+              if (existingParsed == null ||
+                  parsed.updatedAt.isAfter(existingParsed.updatedAt)) {
+                parsedByDate[parsed.entryDateKey] = parsed;
+              }
+            }
+          }
+
+          // Legacy flat month files: Candlebook/<YYYY>/<YYYY-MM>/<YYYY-MM-DD>.candlebook.v1.json
+          for (final file in children.where(
             (c) =>
                 c.mimeType != _folderMimeType &&
                 c.name.endsWith('.candlebook.v1.json'),
           )) {
+            final dateGuess = file.name.substring(0, 10);
+            if (v2DatesPresent.contains(dateGuess) &&
+                _indexByDate[dateGuess]?.migratedFromLegacy == true) {
+              continue;
+            }
             final rawJson =
                 await _downloadTextFile(token: token, fileId: file.id);
             final parsed = CandlebookBackupCodec.parseSingleEntry(rawJson);
@@ -398,45 +884,45 @@ class GoogleDriveService {
               parsedByDate[parsed.entryDateKey] = parsed;
             }
           }
-        }
-
-        // Legacy flat month files: Candlebook/<YYYY>/<YYYY-MM>/<YYYY-MM-DD>.candlebook.v1.json
-        for (final file in children.where(
-          (c) =>
-              c.mimeType != _folderMimeType &&
-              c.name.endsWith('.candlebook.v1.json'),
-        )) {
-          final rawJson =
-              await _downloadTextFile(token: token, fileId: file.id);
-          final parsed = CandlebookBackupCodec.parseSingleEntry(rawJson);
-          final existingParsed = parsedByDate[parsed.entryDateKey];
-          if (existingParsed == null ||
-              parsed.updatedAt.isAfter(existingParsed.updatedAt)) {
-            parsedByDate[parsed.entryDateKey] = parsed;
-          }
-        }
-      }
+        },
+      );
     }
 
+    // Restore remote tags cleanly
+    for (final tagMeta in remoteTags) {
+      if (tagMeta.name.trim().isEmpty) continue;
+      await repo.createOrGetTag(
+        userId: userId,
+        name: tagMeta.name,
+        colorHex: tagMeta.colorHex,
+      );
+    }
+
+    final datesNeedingV2Migration = <JournalEntry>[];
+
+    // 3. Reconcile & heal every downloaded entry non-destructively
     for (final parsed in parsedByDate.values) {
-      final resolvedTagIds = <String>[];
+      if (deletedEntryIds.contains(parsed.entryDateKey)) continue;
+
+      final resolvedTagIds = <String>[...parsed.tagIds];
       for (final tagMeta in parsed.tags) {
         final localTag = await repo.createOrGetTag(
           userId: userId,
           name: tagMeta.name,
           colorHex: tagMeta.colorHex,
         );
-        resolvedTagIds.add(localTag.id);
+        if (!resolvedTagIds.contains(localTag.id)) {
+          resolvedTagIds.add(localTag.id);
+        }
       }
 
       final existing = await repo.getEntryByDate(
         userId,
         JournalDateUtils.fromDateKey(parsed.entryDateKey),
       );
-
       final targetEntryId = existing?.id ?? _uuid.v4();
 
-      // Merge explicit metadata + any orphan image files in Drive's date folder
+      // Merge explicit metadata + any orphaned image files found in Drive folder
       final combinedMeta = <String, BackedUpImageMeta>{
         for (final m in parsed.images) m.id: m,
       };
@@ -453,190 +939,247 @@ class GoogleDriveService {
             originalFilename: rf.name,
             width: 0,
             height: 0,
-            displayWidth: 320.0,
+            displayWidth: 360.0,
           ),
         );
       }
 
-      // Always hydrate missing screenshots for this date entry before skipping.
+      // Download missing image binaries in parallel
       final restoredImageItems = <JournalImageRecord>[];
-      for (final imgMeta in combinedMeta.values) {
-        if (deletedImageIds.contains(imgMeta.id)) continue;
-        final existingImg = await repo.getImageById(imgMeta.id);
-        Uint8List? bytes = existingImg?.localBytes;
-        if (bytes == null || bytes.isEmpty) {
-          final remoteRef = _resolveRemoteImageRef(remoteImageMap, imgMeta);
-          if (remoteRef != null) {
-            bytes = await _downloadBinaryFile(
-              token: token,
-              fileId: remoteRef.id,
-            );
-          } else if (imgMeta.inlineBase64 != null) {
-            bytes = base64Decode(imgMeta.inlineBase64!);
+      await _runBounded(
+        combinedMeta.values.where((m) => !deletedImageIds.contains(m.id)),
+        concurrency: 4,
+        task: (imgMeta) async {
+          final existingImg = await repo.getImageById(imgMeta.id);
+          Uint8List? bytes = existingImg != null
+              ? await repo.resolveImageBytes(existingImg)
+              : null;
+          if (bytes == null || bytes.isEmpty) {
+            final remoteRef = _resolveRemoteImageRef(remoteImageMap, imgMeta);
+            if (remoteRef != null) {
+              bytes = await _downloadBinaryFile(
+                token: token,
+                fileId: remoteRef.id,
+              );
+            } else if (imgMeta.inlineBase64 != null) {
+              bytes = base64Decode(imgMeta.inlineBase64!);
+            }
           }
-        }
-        if (bytes != null && bytes.isNotEmpty) {
-          final fmt = ChartMediaCompressor.detectImageFormat(bytes);
-          final savedRec = JournalImageRecord(
-            id: imgMeta.id,
+          if (bytes != null && bytes.isNotEmpty) {
+            final fmt = ChartMediaCompressor.detectImageFormat(bytes);
+            final dims = ChartMediaCompressor.detectImageDimensions(bytes);
+            final savedRec = JournalImageRecord(
+              id: imgMeta.id,
+              userId: userId,
+              entryId: targetEntryId,
+              storagePath:
+                  '$userId/$targetEntryId/${imgMeta.id}.${fmt.extension}',
+              localBytes: bytes,
+              originalFilename:
+                  imgMeta.originalFilename ?? 'chart_crop.${fmt.extension}',
+              width: dims?.width ?? imgMeta.width,
+              height: dims?.height ?? imgMeta.height,
+              displayWidth: imgMeta.displayWidth ?? 360.0,
+              uploadStatus: ImageUploadStatus.uploaded,
+              createdAt: parsed.createdAt,
+            );
+            await repo.upsertRestoredImage(savedRec);
+            restoredImageItems.add(savedRec);
+            restoredImages++;
+          }
+        },
+      );
+
+      // Heal remote document so any legacy canvasImages or orphaned date images
+      // are locked cleanly in-flow without ever deleting any screenshot.
+      final healedRemote = NotebookDocumentCodec.healToInFlowDocument(
+        parsed.contentJson,
+        extraImages: restoredImageItems,
+        deletedImageIds: deletedImageIds,
+      );
+      final remotePlain = parsed.plainText.trim().isNotEmpty
+          ? parsed.plainText
+          : healedRemote.plainText;
+
+      final needsLegacyMigration = autoMigrateLegacy &&
+          (!v2DatesPresent.contains(parsed.entryDateKey) ||
+              restoredImageItems.any(
+                (r) => !r.storagePath.toLowerCase().endsWith('.webp'),
+              ));
+
+      if (existing == null) {
+        final saved = await repo.upsertRestoredEntry(
+          JournalEntry(
+            id: targetEntryId,
             userId: userId,
-            entryId: targetEntryId,
-            storagePath: '$userId/$targetEntryId/${imgMeta.id}.${fmt.extension}',
-            localBytes: bytes,
-            originalFilename:
-                imgMeta.originalFilename ?? 'chart_crop.${fmt.extension}',
-            width: imgMeta.width,
-            height: imgMeta.height,
-            displayWidth: imgMeta.displayWidth,
-            uploadStatus: ImageUploadStatus.uploaded,
+            entryDateKey: parsed.entryDateKey,
+            title: parsed.title,
+            contentJson: healedRemote.contentJson,
+            plainText: remotePlain,
+            mood: parsed.mood,
+            showMarginLine: parsed.showMarginLine,
+            tagIds: resolvedTagIds,
             createdAt: parsed.createdAt,
-          );
-          await repo.upsertRestoredImage(savedRec);
-          restoredImageItems.add(savedRec);
-          restoredImages++;
-        }
-      }
-
-      if (existing != null) {
-        final localDoc = NotebookDocumentCodec.decode(existing.contentJson);
-        final remoteDoc = NotebookDocumentCodec.decode(parsed.contentJson);
-        final localImageIds = localDoc.canvasImages.map((e) => e.imageId).toSet();
-        final inlineIds = {
-          ...NotebookDocumentCodec.extractInlineImages(localDoc.deltaOps)
-              .map((e) => e.imageId),
-          ...NotebookDocumentCodec.extractInlineImages(remoteDoc.deltaOps)
-              .map((e) => e.imageId),
-        };
-        final extraFromRemote = remoteDoc.canvasImages
-            .where((c) => !localImageIds.contains(c.imageId) && !deletedImageIds.contains(c.imageId))
-            .toList();
-        final knownIds = {
-          ...localImageIds,
-          ...inlineIds,
-          ...extraFromRemote.map((c) => c.imageId),
-        };
-        final extraFromFolder = _buildFallbackCanvasItems(
-          restoredImages: restoredImageItems,
-          existingImages: [...localDoc.canvasImages, ...extraFromRemote],
-          knownIds: knownIds,
-        );
-        final missingCanvasItems = [...extraFromRemote, ...extraFromFolder];
-
-        final isIdentical = existing.title.trim() == parsed.title.trim() &&
-            existing.plainText.trim() == parsed.plainText.trim() &&
-            existing.contentJson == parsed.contentJson &&
-            missingCanvasItems.isEmpty;
-
-        if (isIdentical) {
-          skippedExisting++;
-          continue;
-        }
-
-        if (updateIfRemoteNewer &&
-            existing.syncStatus == EntrySyncStatus.synced &&
-            parsed.updatedAt.isAfter(existing.updatedAt)) {
-          final remoteImgIds = remoteDoc.canvasImages.map((e) => e.imageId).toSet();
-          final mergedCanvas = [
-            ...remoteDoc.canvasImages,
-            ...localDoc.canvasImages
-                .where((c) => !remoteImgIds.contains(c.imageId) && !deletedImageIds.contains(c.imageId)),
-            ...extraFromFolder,
-          ];
-          await repo.upsertRestoredEntry(
-            existing.copyWith(
-              title: parsed.title,
-              contentJson: NotebookDocumentCodec.encode(
-                deltaOps: remoteDoc.deltaOps,
-                canvasImages: mergedCanvas,
-              ),
-              plainText: parsed.plainText,
-              mood: parsed.mood,
-              showMarginLine: parsed.showMarginLine,
-              tagIds: resolvedTagIds.isEmpty ? existing.tagIds : resolvedTagIds,
-              updatedAt: parsed.updatedAt,
-              syncStatus: EntrySyncStatus.synced,
-            ),
-          );
-          restoredEntries++;
-          continue;
-        }
-
-        if (strategy == RestoreConflictStrategy.skipExisting) {
-          skippedExisting++;
-          continue;
-        }
-
-        if (existing.syncStatus == EntrySyncStatus.synced &&
-            missingCanvasItems.isNotEmpty &&
-            existing.title.trim() == parsed.title.trim() &&
-            existing.plainText.trim() == parsed.plainText.trim()) {
-          await repo.upsertRestoredEntry(
-            existing.copyWith(
-              contentJson: NotebookDocumentCodec.encode(
-                deltaOps: localDoc.deltaOps,
-                canvasImages: [...localDoc.canvasImages, ...missingCanvasItems],
-              ),
-            ),
-          );
-          restoredEntries++;
-          continue;
-        }
-
-        // Preserve local entry intact and surface the Drive version via conflict banner.
-        final conflictPayload = jsonEncode({
-          'title': parsed.title,
-          'contentJson': parsed.contentJson,
-          'plainText': parsed.plainText,
-          'mood': parsed.mood,
-          'updatedAt': parsed.updatedAt.toUtc().toIso8601String(),
-        });
-        await repo.upsertRestoredEntry(
-          existing.copyWith(
-            syncStatus: EntrySyncStatus.conflict,
-            conflictPayloadJson: conflictPayload,
+            updatedAt: parsed.updatedAt,
+            baseUpdatedAt: parsed.updatedAt,
+            syncStatus: EntrySyncStatus.synced,
           ),
         );
-        markedForReview++;
+        if (needsLegacyMigration) datesNeedingV2Migration.add(saved);
+        restoredEntries++;
         continue;
       }
 
-      final remoteDoc = NotebookDocumentCodec.decode(parsed.contentJson);
-      final knownIds = {
-        ...remoteDoc.canvasImages.map((c) => c.imageId),
-        ...NotebookDocumentCodec.extractInlineImages(remoteDoc.deltaOps)
-            .map((e) => e.imageId),
-      };
-      final extraFromFolder = _buildFallbackCanvasItems(
-        restoredImages: restoredImageItems,
-        existingImages: remoteDoc.canvasImages,
-        knownIds: knownIds,
+      final existingImagesLocal = await repo.getImagesForEntry(existing.id);
+      final healedLocal = NotebookDocumentCodec.healToInFlowDocument(
+        existing.contentJson,
+        extraImages: [...existingImagesLocal, ...restoredImageItems],
+        deletedImageIds: deletedImageIds,
       );
-      final finalContentJson = extraFromFolder.isEmpty
-          ? parsed.contentJson
-          : NotebookDocumentCodec.encode(
-              deltaOps: remoteDoc.deltaOps,
-              canvasImages: [...remoteDoc.canvasImages, ...extraFromFolder],
-            );
 
+      final idxEntryForDate = _indexByDate[existing.entryDateKey];
+      final localHashNow = SyncConflictHelper.computeContentHash(
+        entryDateKey: existing.entryDateKey,
+        title: existing.title,
+        contentJson: healedLocal.contentJson,
+        plainText: existing.plainText.trim().isNotEmpty
+            ? existing.plainText
+            : healedLocal.plainText,
+        mood: existing.mood,
+        showMarginLine: existing.showMarginLine,
+      );
+      final localHasUnpushedEdits =
+          existing.syncStatus == EntrySyncStatus.pendingUpsert ||
+              existing.syncStatus == EntrySyncStatus.conflict ||
+              existing.baseUpdatedAt == null ||
+              existing.updatedAt.isAfter(existing.baseUpdatedAt!) ||
+              (idxEntryForDate?.contentHash != null &&
+                  idxEntryForDate!.contentHash != localHashNow);
+      final outcome = SyncConflictHelper.evaluateMerge(
+        entryDateKey: existing.entryDateKey,
+        localTitle: existing.title,
+        localContentJson: healedLocal.contentJson,
+        localPlainText: existing.plainText.trim().isNotEmpty
+            ? existing.plainText
+            : healedLocal.plainText,
+        localMood: existing.mood,
+        localMargin: existing.showMarginLine,
+        localUpdatedAt: existing.updatedAt,
+        localBaseUpdatedAt: existing.baseUpdatedAt,
+        localHasPendingEdits: localHasUnpushedEdits,
+        remoteTitle: parsed.title,
+        remoteContentJson: healedRemote.contentJson,
+        remotePlainText: remotePlain,
+        remoteMood: parsed.mood,
+        remoteMargin: parsed.showMarginLine,
+        remoteUpdatedAt: parsed.updatedAt,
+        flagDivergentWhenBothNonEmpty:
+            strategy == RestoreConflictStrategy.preserveLocalMarkConflict,
+      );
+
+      if (outcome == SyncMergeOutcome.identical) {
+        if (healedLocal.changed || existing.hasConflict) {
+          await repo.upsertRestoredEntry(
+            existing.copyWith(
+              contentJson: healedLocal.contentJson,
+              plainText: existing.plainText.trim().isNotEmpty
+                  ? existing.plainText
+                  : healedLocal.plainText,
+              tagIds: resolvedTagIds.isEmpty ? existing.tagIds : resolvedTagIds,
+              baseUpdatedAt: parsed.updatedAt,
+              clearConflict: true,
+              syncStatus: EntrySyncStatus.synced,
+            ),
+          );
+        }
+        if (needsLegacyMigration) datesNeedingV2Migration.add(existing);
+        skippedExisting++;
+        continue;
+      }
+
+      if (outcome == SyncMergeOutcome.adoptRemote ||
+          (outcome == SyncMergeOutcome.conflict &&
+              updateIfRemoteNewer &&
+              existing.syncStatus == EntrySyncStatus.synced &&
+              parsed.updatedAt.isAfter(existing.updatedAt))) {
+        final saved = await repo.upsertRestoredEntry(
+          existing.copyWith(
+            title: parsed.title,
+            contentJson: healedRemote.contentJson,
+            plainText: remotePlain,
+            mood: parsed.mood,
+            clearMood: parsed.mood == null,
+            showMarginLine: parsed.showMarginLine,
+            tagIds: resolvedTagIds.isEmpty ? existing.tagIds : resolvedTagIds,
+            updatedAt: parsed.updatedAt,
+            baseUpdatedAt: parsed.updatedAt,
+            clearConflict: true,
+            syncStatus: EntrySyncStatus.synced,
+          ),
+        );
+        if (needsLegacyMigration) datesNeedingV2Migration.add(saved);
+        restoredEntries++;
+        continue;
+      }
+
+      if (outcome == SyncMergeOutcome.keepLocal) {
+        if (healedLocal.changed || existing.hasConflict) {
+          await repo.upsertRestoredEntry(
+            existing.copyWith(
+              contentJson: healedLocal.contentJson,
+              clearConflict: true,
+              baseUpdatedAt: parsed.updatedAt,
+              syncStatus: EntrySyncStatus.pendingUpsert,
+            ),
+          );
+        }
+        skippedExisting++;
+        continue;
+      }
+
+      // Genuine dual non-empty divergence: never silently overwrite either device.
+      if (strategy == RestoreConflictStrategy.skipExisting) {
+        skippedExisting++;
+        continue;
+      }
+
+      final remoteConflict = ConflictRemoteVersion(
+        title: parsed.title,
+        contentJson: healedRemote.contentJson,
+        plainText: remotePlain,
+        updatedAt: parsed.updatedAt,
+        mood: parsed.mood,
+        showMarginLine: parsed.showMarginLine,
+        tagIds: resolvedTagIds,
+      );
       await repo.upsertRestoredEntry(
-        JournalEntry(
-          id: targetEntryId,
-          userId: userId,
-          entryDateKey: parsed.entryDateKey,
-          title: parsed.title,
-          contentJson: finalContentJson,
-          plainText: parsed.plainText,
-          mood: parsed.mood,
-          showMarginLine: parsed.showMarginLine,
-          tagIds: resolvedTagIds,
-          createdAt: parsed.createdAt,
-          updatedAt: parsed.updatedAt,
-          baseUpdatedAt: parsed.updatedAt,
-          syncStatus: EntrySyncStatus.synced,
+        existing.copyWith(
+          syncStatus: EntrySyncStatus.conflict,
+          conflictPayloadJson: jsonEncode(remoteConflict.toJson()),
         ),
       );
-      restoredEntries++;
+      markedForReview++;
     }
+
+    // 4. Non-destructive background migration of legacy entries into V2 `.txt` + `.webp`
+    if (autoMigrateLegacy && datesNeedingV2Migration.isNotEmpty) {
+      try {
+        await backupEntries(
+          repo: repo,
+          userId: userId,
+          subset: datesNeedingV2Migration,
+          interactiveAuthIfNeeded: false,
+        );
+        for (final m in datesNeedingV2Migration) {
+          final idx = _indexByDate[m.entryDateKey];
+          if (idx != null) idx.migratedFromLegacy = true;
+        }
+      } catch (_) {
+        // Non-fatal: legacy files remain untouched and migration retries next sync.
+      }
+    }
+
+    await _saveLocalIndexPref(repo: repo, userId: userId);
 
     return DriveRestoreSummary(
       restoredEntries: restoredEntries,
@@ -644,6 +1187,197 @@ class GoogleDriveService {
       skippedExisting: skippedExisting,
       markedForReview: markedForReview,
     );
+  }
+
+  // --------------------------------------------------------------------------
+  // Index Manifest Helpers
+  // --------------------------------------------------------------------------
+
+  Future<void> _loadLocalIndexPref({
+    required JournalRepository repo,
+    required String userId,
+  }) async {
+    try {
+      final raw = await repo.getPreference('$_localIndexPrefPrefix$userId');
+      if (raw == null || raw.isEmpty) return;
+      final decoded = jsonDecode(raw);
+      if (decoded is Map<String, dynamic>) {
+        final entries = decoded['entries'];
+        if (entries is Map<String, dynamic>) {
+          entries.forEach((k, v) {
+            if (v is Map<String, dynamic>) {
+              _indexByDate.putIfAbsent(k, () => _DriveDateIndexEntry.fromJson(v));
+            }
+          });
+        }
+      }
+    } catch (_) {}
+  }
+
+  Future<void> _saveLocalIndexPref({
+    required JournalRepository repo,
+    required String userId,
+  }) async {
+    try {
+      final encoded = jsonEncode({
+        'entries': {
+          for (final e in _indexByDate.entries) e.key: e.value.toJson(),
+        },
+      });
+      await repo.setPreference('$_localIndexPrefPrefix$userId', encoded);
+    } catch (_) {}
+  }
+
+  Future<void> _loadIndexFromDriveOrCache({
+    required String token,
+    required String rootId,
+    required JournalRepository repo,
+    required String userId,
+  }) async {
+    await _loadLocalIndexPref(repo: repo, userId: userId);
+    final idxFile = await _findChildByName(
+      token: token,
+      name: _indexV2Filename,
+      parentId: rootId,
+    );
+    if (idxFile != null) {
+      try {
+        final raw = await _downloadTextFile(token: token, fileId: idxFile.id);
+        final decoded = jsonDecode(raw);
+        if (decoded is Map<String, dynamic>) {
+          _mergeDecodedIndex(decoded, [], {}, {});
+        }
+      } catch (_) {}
+    }
+    _indexLoadedFromDrive = true;
+  }
+
+  void _mergeDecodedIndex(
+    Map<String, dynamic> decoded,
+    List<BackedUpTag> remoteTags,
+    Set<String> deletedEntryIds,
+    Set<String> deletedImageIds,
+  ) {
+    final entries = decoded['entries'];
+    if (entries is Map<String, dynamic>) {
+      entries.forEach((k, v) {
+        if (v is Map<String, dynamic>) {
+          _indexByDate[k] = _DriveDateIndexEntry.fromJson(v);
+        }
+      });
+    }
+    final delE = decoded['deletedEntryIds'];
+    if (delE is List) {
+      for (final x in delE) {
+        final s = x.toString();
+        deletedEntryIds.add(s);
+        _deletedEntryIdsCache.add(s);
+      }
+    }
+    final delI = decoded['deletedImageIds'];
+    if (delI is List) {
+      for (final x in delI) {
+        final s = x.toString();
+        deletedImageIds.add(s);
+        _deletedImageIdsCache.add(s);
+      }
+    }
+    final tags = decoded['tags'];
+    if (tags is List) {
+      for (final t in tags) {
+        if (t is Map && t['name'] is String) {
+          remoteTags.add(
+            BackedUpTag(
+              id: (t['id'] as String?) ?? t['name'].toString(),
+              name: t['name'] as String,
+              colorHex: (t['colorHex'] ?? '#704628').toString(),
+            ),
+          );
+        }
+      }
+    }
+  }
+
+  Future<void> _saveIndexToDriveAndCache({
+    required String token,
+    required String rootId,
+    required JournalRepository repo,
+    required String userId,
+    required List<JournalTag> tags,
+    required List<String> deletedEntryIds,
+    required List<String> deletedImageIds,
+    required DateTime completedAt,
+  }) async {
+    final payload = jsonEncode({
+      'formatVersion': 2,
+      'app': 'candlebook',
+      'lastSyncAtUtc': completedAt.toUtc().toIso8601String(),
+      'lastSyncAtIst': JournalDateUtils.toIstIsoString(completedAt),
+      'tags': tags
+          .where((t) => t.deletedAt == null)
+          .map((t) => {'id': t.id, 'name': t.name, 'colorHex': t.colorHex})
+          .toList(),
+      'deletedEntryIds': deletedEntryIds,
+      'deletedImageIds': deletedImageIds,
+      'entries': {
+        for (final e in _indexByDate.entries) e.key: e.value.toJson(),
+      },
+    });
+    final cachedFile =
+        _cachedFileByParentAndName['$rootId/$_indexV2Filename'];
+    await _upsertMultipartFile(
+      token: token,
+      name: _indexV2Filename,
+      parentId: rootId,
+      mimeType: 'application/json',
+      bytes: Uint8List.fromList(utf8.encode(payload)),
+      knownFileId: cachedFile?.id,
+    );
+    await _saveLocalIndexPref(repo: repo, userId: userId);
+  }
+
+  Future<List<JournalImageRecord>> _collectEntryImages({
+    required JournalRepository repo,
+    required String userId,
+    required JournalEntry entry,
+  }) async {
+    final byEntryImages = await repo.getImagesForEntry(entry.id);
+    final seenImgIds = byEntryImages.map((i) => i.id).toSet();
+    final entryImages = <JournalImageRecord>[...byEntryImages];
+    final decodedEntry = NotebookDocumentCodec.decode(entry.contentJson);
+    for (final ci in decodedEntry.canvasImages) {
+      if (seenImgIds.add(ci.imageId)) {
+        final byId = await repo.getImageById(ci.imageId);
+        if (byId != null && byId.deletedAt == null) entryImages.add(byId);
+      }
+    }
+    for (final ii in NotebookDocumentCodec.extractInlineImages(
+      decodedEntry.deltaOps,
+    )) {
+      if (seenImgIds.add(ii.imageId)) {
+        final byId = await repo.getImageById(ii.imageId);
+        if (byId != null && byId.deletedAt == null) {
+          entryImages.add(byId);
+        } else if (ii.bytes != null && ii.bytes!.isNotEmpty) {
+          entryImages.add(
+            JournalImageRecord(
+              id: ii.imageId,
+              userId: userId,
+              entryId: entry.id,
+              storagePath: '$userId/${entry.id}/${ii.imageId}.${ii.extension}',
+              localBytes: ii.bytes,
+              originalFilename: 'inline_chart.${ii.extension}',
+              width: 0,
+              height: 0,
+              displayWidth: ii.displayWidth ?? 360.0,
+              uploadStatus: ImageUploadStatus.pendingUpload,
+              createdAt: entry.createdAt,
+            ),
+          );
+        }
+      }
+    }
+    return entryImages;
   }
 
   // --------------------------------------------------------------------------
@@ -665,7 +1399,11 @@ class GoogleDriveService {
           .map((id) => tagById[id])
           .whereType<JournalTag>()
           .toList();
-      final images = await repo.getImagesForEntry(entry.id);
+      final images = await _collectEntryImages(
+        repo: repo,
+        userId: userId,
+        entry: entry,
+      );
       final hydratedImages = <JournalImageRecord>[];
       for (final img in images) {
         final bytes = await repo.resolveImageBytes(img);
@@ -689,47 +1427,36 @@ class GoogleDriveService {
   Future<DriveRestoreSummary> importExportArchive({
     required JournalRepository repo,
     required String userId,
-    required String jsonText,
+    required Uint8List jsonBytes,
     RestoreConflictStrategy strategy = RestoreConflictStrategy.skipExisting,
   }) async {
     final dynamic decoded;
     try {
-      decoded = jsonDecode(jsonText);
+      decoded = jsonDecode(utf8.decode(jsonBytes));
     } catch (_) {
       throw const GoogleDriveException(
         GoogleDriveErrorKind.corruptData,
-        'Selected export file is not valid JSON.',
+        'Backup file is not valid JSON.',
       );
     }
-    if (decoded is! Map<String, dynamic>) {
+
+    if (decoded is! Map<String, dynamic> ||
+        decoded['schema'] != CandlebookBackupCodec.archiveSchema) {
       throw const GoogleDriveException(
         GoogleDriveErrorKind.corruptData,
-        'Invalid Candlebook backup archive structure.',
+        'Unrecognized Candlebook backup archive format.',
       );
     }
 
-    final rawEntries = decoded['entries'] is List
-        ? (decoded['entries'] as List)
-        : (decoded['schema'] == CandlebookBackupCodec.entrySchema
-            ? [decoded]
-            : null);
-
-    if (rawEntries == null) {
-      throw const GoogleDriveException(
-        GoogleDriveErrorKind.corruptData,
-        'Backup file does not contain Candlebook entries.',
-      );
-    }
-
+    final rawEntries = (decoded['entries'] as List?) ?? const [];
     var restoredEntries = 0;
     var restoredImages = 0;
     var skippedExisting = 0;
     var markedForReview = 0;
 
-    for (final rawItem in rawEntries) {
-      if (rawItem is! Map<String, dynamic>) continue;
-      final parsed = CandlebookBackupCodec.parseSingleEntry(jsonEncode(rawItem));
-
+    for (final raw in rawEntries) {
+      if (raw is! Map<String, dynamic>) continue;
+      final parsed = CandlebookBackupCodec.parseSingleEntry(jsonEncode(raw));
       final resolvedTagIds = <String>[];
       for (final tagMeta in parsed.tags) {
         final localTag = await repo.createOrGetTag(
@@ -744,47 +1471,80 @@ class GoogleDriveService {
         userId,
         JournalDateUtils.fromDateKey(parsed.entryDateKey),
       );
+      final targetEntryId = existing?.id ?? _uuid.v4();
+      final healedDoc = NotebookDocumentCodec.healToInFlowDocument(
+        parsed.contentJson,
+      );
+
       if (existing != null) {
-        final isIdentical = existing.title.trim() == parsed.title.trim() &&
-            existing.plainText.trim() == parsed.plainText.trim() &&
-            existing.contentJson == parsed.contentJson;
-        if (isIdentical || strategy == RestoreConflictStrategy.skipExisting) {
+        final outcome = SyncConflictHelper.evaluateMerge(
+          entryDateKey: existing.entryDateKey,
+          localTitle: existing.title,
+          localContentJson: existing.contentJson,
+          localPlainText: existing.plainText,
+          localMood: existing.mood,
+          localMargin: existing.showMarginLine,
+          localUpdatedAt: existing.updatedAt,
+          localBaseUpdatedAt: existing.baseUpdatedAt,
+          localHasPendingEdits: true,
+          remoteTitle: parsed.title,
+          remoteContentJson: healedDoc.contentJson,
+          remotePlainText: parsed.plainText,
+          remoteMood: parsed.mood,
+          remoteMargin: parsed.showMarginLine,
+          remoteUpdatedAt: parsed.updatedAt,
+          flagDivergentWhenBothNonEmpty: true,
+        );
+        if (outcome == SyncMergeOutcome.identical ||
+            outcome == SyncMergeOutcome.keepLocal ||
+            (outcome == SyncMergeOutcome.conflict &&
+                strategy == RestoreConflictStrategy.skipExisting)) {
           skippedExisting++;
           continue;
         }
-        final conflictPayload = jsonEncode({
-          'title': parsed.title,
-          'contentJson': parsed.contentJson,
-          'plainText': parsed.plainText,
-          'mood': parsed.mood,
-          'updatedAt': parsed.updatedAt.toUtc().toIso8601String(),
-        });
-        await repo.upsertRestoredEntry(
-          existing.copyWith(
-            syncStatus: EntrySyncStatus.conflict,
-            conflictPayloadJson: conflictPayload,
-          ),
-        );
-        markedForReview++;
-        continue;
+        if (outcome == SyncMergeOutcome.conflict) {
+          final conflictPayload = jsonEncode(
+            ConflictRemoteVersion(
+              title: parsed.title,
+              contentJson: healedDoc.contentJson,
+              plainText: parsed.plainText,
+              updatedAt: parsed.updatedAt,
+              mood: parsed.mood,
+              showMarginLine: parsed.showMarginLine,
+              tagIds: resolvedTagIds,
+            ).toJson(),
+          );
+          await repo.upsertRestoredEntry(
+            existing.copyWith(
+              syncStatus: EntrySyncStatus.conflict,
+              conflictPayloadJson: conflictPayload,
+            ),
+          );
+          markedForReview++;
+          continue;
+        }
       }
 
-      final targetEntryId = _uuid.v4();
       for (final imgMeta in parsed.images) {
         if (imgMeta.inlineBase64 == null) continue;
         final bytes = base64Decode(imgMeta.inlineBase64!);
+        final fmt = ChartMediaCompressor.detectImageFormat(bytes);
         await repo.upsertRestoredImage(
           JournalImageRecord(
             id: imgMeta.id,
             userId: userId,
             entryId: targetEntryId,
-            storagePath: '$userId/$targetEntryId/${imgMeta.id}.png',
+            storagePath:
+                '$userId/$targetEntryId/${imgMeta.id}.${fmt.extension}',
             localBytes: bytes,
-            originalFilename: imgMeta.originalFilename ?? 'chart_crop.png',
+            originalFilename:
+                imgMeta.originalFilename ?? 'chart_crop.${fmt.extension}',
             width: imgMeta.width,
             height: imgMeta.height,
             displayWidth: imgMeta.displayWidth,
-            uploadStatus: ImageUploadStatus.pendingUpload,
+            uploadStatus: userId == 'local-guest'
+                ? ImageUploadStatus.uploaded
+                : ImageUploadStatus.pendingUpload,
             createdAt: parsed.createdAt,
           ),
         );
@@ -797,7 +1557,7 @@ class GoogleDriveService {
           userId: userId,
           entryDateKey: parsed.entryDateKey,
           title: parsed.title,
-          contentJson: parsed.contentJson,
+          contentJson: healedDoc.contentJson,
           plainText: parsed.plainText,
           mood: parsed.mood,
           showMarginLine: parsed.showMarginLine,
@@ -821,7 +1581,7 @@ class GoogleDriveService {
   }
 
   // --------------------------------------------------------------------------
-  // Google Drive REST v3 Primitives
+  // Google Drive REST v3 Primitives (with 404 retry & metadata caching)
   // --------------------------------------------------------------------------
 
   Future<String> _findOrCreateFolder({
@@ -845,7 +1605,7 @@ class GoogleDriveService {
 
     final res = await _send(
       () => _http.post(
-        Uri.parse('$_driveFilesEndpoint?fields=id,name,mimeType'),
+        Uri.parse('$_driveFilesEndpoint?fields=id,name,mimeType,modifiedTime'),
         headers: {
           'Authorization': 'Bearer $token',
           'Content-Type': 'application/json; charset=utf-8',
@@ -870,6 +1630,10 @@ class GoogleDriveService {
     String? parentId,
     String? mimeType,
   }) async {
+    final cacheKey = '${parentId ?? 'root'}/$name';
+    final cached = _cachedFileByParentAndName[cacheKey];
+    if (cached != null) return cached;
+
     final escapedName = name.replaceAll("'", r"\'");
     final parentClause =
         parentId != null ? " and '$parentId' in parents" : " and 'root' in parents";
@@ -880,7 +1644,7 @@ class GoogleDriveService {
       queryParameters: {
         'q': q,
         'spaces': 'drive',
-        'fields': 'files(id,name,mimeType)',
+        'fields': 'files(id,name,mimeType,modifiedTime)',
         'pageSize': '1',
       },
     );
@@ -895,11 +1659,14 @@ class GoogleDriveService {
     final files = (decoded['files'] as List?) ?? const [];
     if (files.isEmpty) return null;
     final first = files.first as Map<String, dynamic>;
-    return _DriveFileRef(
+    final ref = _DriveFileRef(
       id: first['id'] as String,
       name: first['name'] as String,
       mimeType: (first['mimeType'] as String?) ?? '',
+      modifiedTime: first['modifiedTime'] as String?,
     );
+    _cachedFileByParentAndName[cacheKey] = ref;
+    return ref;
   }
 
   Future<List<_DriveFileRef>> _listChildren({
@@ -918,7 +1685,7 @@ class GoogleDriveService {
         queryParameters: {
           'q': q,
           'spaces': 'drive',
-          'fields': 'nextPageToken,files(id,name,mimeType)',
+          'fields': 'nextPageToken,files(id,name,mimeType,modifiedTime)',
           'pageSize': '200',
           'pageToken': ?pageToken,
         },
@@ -938,6 +1705,7 @@ class GoogleDriveService {
               id: raw['id'] as String,
               name: raw['name'] as String,
               mimeType: (raw['mimeType'] as String?) ?? '',
+              modifiedTime: raw['modifiedTime'] as String?,
             ),
           );
         }
@@ -948,57 +1716,100 @@ class GoogleDriveService {
     return refs;
   }
 
-  Future<void> _upsertMultipartFile({
+  Future<_DriveFileRef> _upsertMultipartFile({
     required String token,
     required String name,
     required String parentId,
     required String mimeType,
     required Uint8List bytes,
+    String? knownFileId,
   }) async {
-    final existing = await _findChildByName(
-      token: token,
-      name: name,
-      parentId: parentId,
-    );
-
-    final metadata = <String, dynamic>{
-      'name': name,
-      'mimeType': mimeType,
-      if (existing == null) 'parents': [parentId],
-    };
-
-    const boundary = 'candlebook_drive_boundary_7f9a21';
-    final builder = BytesBuilder()
-      ..add(utf8.encode('--$boundary\r\n'))
-      ..add(utf8.encode('Content-Type: application/json; charset=UTF-8\r\n\r\n'))
-      ..add(utf8.encode(jsonEncode(metadata)))
-      ..add(utf8.encode('\r\n--$boundary\r\n'))
-      ..add(utf8.encode('Content-Type: $mimeType\r\n\r\n'))
-      ..add(bytes)
-      ..add(utf8.encode('\r\n--$boundary--\r\n'));
-    final bodyBytes = builder.takeBytes();
-
-    final headers = {
-      'Authorization': 'Bearer $token',
-      'Content-Type': 'multipart/related; boundary=$boundary',
-    };
-
-    if (existing != null) {
-      await _send(
-        () => _http.patch(
-          Uri.parse('$_driveUploadEndpoint/${existing.id}?uploadType=multipart'),
-          headers: headers,
-          body: bodyBytes,
-        ),
+    var targetFileId = knownFileId;
+    if (targetFileId == null) {
+      final existing = await _findChildByName(
+        token: token,
+        name: name,
+        parentId: parentId,
       );
-    } else {
-      await _send(
-        () => _http.post(
-          Uri.parse('$_driveUploadEndpoint?uploadType=multipart'),
-          headers: headers,
-          body: bodyBytes,
-        ),
+      targetFileId = existing?.id;
+    }
+
+    Future<_DriveFileRef> uploadWithId(String? patchId) async {
+      final metadata = <String, dynamic>{
+        'name': name,
+        'mimeType': mimeType,
+        if (patchId == null) 'parents': [parentId],
+      };
+
+      const boundary = 'candlebook_drive_boundary_7f9a21';
+      final builder = BytesBuilder()
+        ..add(utf8.encode('--$boundary\r\n'))
+        ..add(utf8.encode('Content-Type: application/json; charset=UTF-8\r\n\r\n'))
+        ..add(utf8.encode(jsonEncode(metadata)))
+        ..add(utf8.encode('\r\n--$boundary\r\n'))
+        ..add(utf8.encode('Content-Type: $mimeType\r\n\r\n'))
+        ..add(bytes)
+        ..add(utf8.encode('\r\n--$boundary--\r\n'));
+      final bodyBytes = builder.takeBytes();
+
+      final headers = {
+        'Authorization': 'Bearer $token',
+        'Content-Type': 'multipart/related; boundary=$boundary',
+      };
+
+      final http.Response res;
+      if (patchId != null) {
+        res = await _send(
+          () => _http.patch(
+            Uri.parse(
+              '$_driveUploadEndpoint/$patchId?uploadType=multipart&fields=id,name,mimeType,modifiedTime',
+            ),
+            headers: headers,
+            body: bodyBytes,
+          ),
+        );
+      } else {
+        res = await _send(
+          () => _http.post(
+            Uri.parse(
+              '$_driveUploadEndpoint?uploadType=multipart&fields=id,name,mimeType,modifiedTime',
+            ),
+            headers: headers,
+            body: bodyBytes,
+          ),
+        );
+      }
+
+      if (res.body.isNotEmpty) {
+        try {
+          final decoded = jsonDecode(res.body);
+          if (decoded is Map<String, dynamic> && decoded['id'] is String) {
+            final ref = _DriveFileRef(
+              id: decoded['id'] as String,
+              name: (decoded['name'] as String?) ?? name,
+              mimeType: (decoded['mimeType'] as String?) ?? mimeType,
+              modifiedTime: decoded['modifiedTime'] as String?,
+            );
+            _cachedFileByParentAndName['$parentId/$name'] = ref;
+            return ref;
+          }
+        } catch (_) {}
+      }
+      return _DriveFileRef(
+        id: patchId ?? '',
+        name: name,
+        mimeType: mimeType,
       );
+    }
+
+    try {
+      return await uploadWithId(targetFileId);
+    } on GoogleDriveException catch (e) {
+      if (targetFileId != null && e.statusCode == 404) {
+        _cachedFileByParentAndName.remove('$parentId/$name');
+        return uploadWithId(null);
+      }
+      rethrow;
     }
   }
 
@@ -1066,8 +1877,6 @@ class GoogleDriveService {
     );
   }
 
-  /// Downloads a single screenshot binary by its UUID from Google Drive
-  /// (scanning `Candlebook/` app-owned files).
   Future<Uint8List?> downloadImageById({
     required String imageId,
     bool interactiveAuthIfNeeded = false,
@@ -1076,6 +1885,12 @@ class GoogleDriveService {
       final token = await _auth.obtainAccessToken(
         interactive: interactiveAuthIfNeeded,
       );
+      for (final idx in _indexByDate.values) {
+        final cached = idx.imageFiles[imageId];
+        if (cached != null) {
+          return await _downloadBinaryFile(token: token, fileId: cached.id);
+        }
+      }
       final escaped = '$imageId.'.replaceAll("'", r"\'");
       final q = "name contains '$escaped' and trashed = false";
       final uri = Uri.parse(_driveFilesEndpoint).replace(
@@ -1126,49 +1941,6 @@ class GoogleDriveService {
       if (entry.key.startsWith(prefix)) return entry.value;
     }
     return null;
-  }
-
-  List<CanvasImageItem> _buildFallbackCanvasItems({
-    required List<JournalImageRecord> restoredImages,
-    required List<CanvasImageItem> existingImages,
-    required Set<String> knownIds,
-  }) {
-    final out = <CanvasImageItem>[];
-    var maxY = existingImages.fold<double>(
-      24.0,
-      (best, item) => best > (item.y + item.height + 16.0)
-          ? best
-          : (item.y + item.height + 16.0),
-    );
-    var maxZ = existingImages.fold<int>(
-      0,
-      (best, item) => best > item.zIndex ? best : item.zIndex,
-    );
-
-    for (final img in restoredImages) {
-      if (!knownIds.add(img.id)) continue;
-      final aspect = (img.width > 0 && img.height > 0)
-          ? img.width / img.height
-          : 1.5;
-      final w = (img.displayWidth ?? 300.0).clamp(160.0, 420.0);
-      final h = (w / aspect).clamp(CanvasImageItem.minHeight, 620.0);
-      maxZ++;
-      out.add(
-        CanvasImageItem(
-          imageId: img.id,
-          storagePath: img.storagePath,
-          x: 24.0,
-          y: maxY,
-          width: w.toDouble(),
-          height: h.toDouble(),
-          zIndex: maxZ,
-          lockAspect: true,
-          naturalAspectRatio: aspect,
-        ),
-      );
-      maxY += h + 16.0;
-    }
-    return out;
   }
 
   String _extractApiMessage(String body) {

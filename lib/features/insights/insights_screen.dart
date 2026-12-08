@@ -23,7 +23,8 @@ class InsightsScreen extends ConsumerWidget {
     final tagById = {for (final t in tags) t.id: t};
 
     final totalEntries = entries.length;
-    final activeDaysThisMonth = _countActiveDaysInMonth(entries, DateTime.now());
+    final todayIst = JournalDateUtils.todayIst();
+    final activeDaysThisMonth = _countActiveDaysInMonth(entries, todayIst);
     final streak = _calculateWritingStreak(entries);
     final totalWords = entries.fold<int>(
       0,
@@ -180,7 +181,7 @@ class InsightsScreen extends ConsumerWidget {
   int _calculateWritingStreak(List<JournalEntry> entries) {
     if (entries.isEmpty) return 0;
     final keys = entries.map((e) => e.entryDateKey).toSet();
-    var cursor = JournalDateUtils.dateOnly(DateTime.now());
+    var cursor = JournalDateUtils.todayIst();
     if (!keys.contains(JournalDateUtils.toDateKey(cursor))) {
       cursor = cursor.subtract(const Duration(days: 1));
     }
@@ -193,7 +194,7 @@ class InsightsScreen extends ConsumerWidget {
   }
 
   List<_MonthCount> _lastSixMonthsCounts(List<JournalEntry> entries) {
-    final now = DateTime.now();
+    final now = JournalDateUtils.todayIst();
     final counts = <String, int>{};
     for (final e in entries) {
       final key = JournalDateUtils.toMonthKey(e.entryDate);

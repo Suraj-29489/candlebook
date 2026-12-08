@@ -18,9 +18,10 @@ import {
 import { AppBrandIcon } from '@/components/AppBrandIcon';
 import { AppShell } from '@/components/AppShell';
 import { NotebookPageCard } from '@/components/PaperCanvas';
+import { UserAvatar } from '@/components/UserAvatar';
 import { useCandlebook } from '@/lib/CandlebookContext';
 import { APP_CONSTANTS, PAPER_THEME_CONFIG } from '@/lib/constants';
-import { formatDateTimeShort } from '@/lib/dateUtils';
+import { formatDateTimeShort, toIstDateKey } from '@/lib/dateUtils';
 import { DriveRestoreConflictMode } from '@/lib/googleDriveService';
 import { PaperTheme, WritingFontFamily } from '@/types/journal';
 
@@ -73,7 +74,7 @@ export default function SettingsPage() {
       const url = URL.createObjectURL(blob);
       const a = document.createElement('a');
       a.href = url;
-      a.download = `candlebook-backup-${new Date().toISOString().slice(0, 10)}.candlebook.archive.v1.json`;
+      a.download = `candlebook-backup-${toIstDateKey(new Date())}.candlebook.archive.v1.json`;
       a.click();
       URL.revokeObjectURL(url);
       setStatusMessage('Downloaded self-contained Candlebook JSON archive.');
@@ -120,18 +121,11 @@ export default function SettingsPage() {
             </h2>
             <div className="mt-4 flex flex-wrap items-center justify-between gap-4">
               <div className="flex items-center gap-3.5">
-                {profile.avatarUrl ? (
-                  // eslint-disable-next-line @next/next/no-img-element
-                  <img
-                    src={profile.avatarUrl}
-                    alt={profile.displayName || 'Profile'}
-                    className="h-12 w-12 rounded-full border border-[#D6BE9F] object-cover"
-                  />
-                ) : (
-                  <div className="flex h-12 w-12 items-center justify-center rounded-full border border-[#D6BE9F] bg-[#E9D6BD] text-lg font-bold text-[#704628]">
-                    {(profile.displayName || 'L').slice(0, 1).toUpperCase()}
-                  </div>
-                )}
+                <UserAvatar
+                  avatarUrl={isGuest ? null : profile.avatarUrl}
+                  displayName={isGuest ? 'L' : profile.displayName}
+                  size="lg"
+                />
                 <div>
                   <p className="text-base font-bold text-[#432815]">
                     {isGuest

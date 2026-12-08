@@ -54,7 +54,7 @@ class _EntriesScreenState extends ConsumerState<EntriesScreen> {
   }
 
   Future<void> _pickMonthFilter() async {
-    final now = DateTime.now();
+    final now = JournalDateUtils.todayIst();
     final picked = await showDatePicker(
       context: context,
       initialDate: _filterMonth ?? now,
@@ -142,7 +142,9 @@ class _EntriesScreenState extends ConsumerState<EntriesScreen> {
                     ),
                     FilledButton.icon(
                       onPressed: () {
-                        final today = JournalDateUtils.toDateKey(DateTime.now());
+                        final today = JournalDateUtils.toDateKey(
+                          JournalDateUtils.todayIst(),
+                        );
                         context.push('/editor/$today');
                       },
                       icon: const Icon(Icons.edit_note_rounded, size: 19),

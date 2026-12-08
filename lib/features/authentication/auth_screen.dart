@@ -11,6 +11,7 @@ import 'package:candlebook/core/theme/app_theme.dart';
 import 'package:candlebook/shared/providers/app_providers.dart';
 import 'package:candlebook/shared/widgets/app_brand_icon.dart';
 import 'package:candlebook/shared/widgets/paper_background.dart';
+import 'package:candlebook/shared/widgets/user_avatar.dart';
 
 /// Paper-styled Google Sign-In screen following Candlebook's editorial theme.
 /// Uses Google's official OAuth flow for Android and Website with persistent
@@ -394,24 +395,12 @@ class _ConnectedGoogleBanner extends StatelessWidget {
         children: [
           Row(
             children: [
-              CircleAvatar(
+              UserAvatar(
+                avatarUrl: avatarUrl,
+                displayName: displayName,
+                fallbackInitial: displayName.isNotEmpty ? displayName[0] : 'C',
                 radius: 22,
-                backgroundColor: AppColors.deepBrown,
-                backgroundImage:
-                    (avatarUrl != null && avatarUrl!.isNotEmpty)
-                        ? NetworkImage(avatarUrl!)
-                        : null,
-                child: (avatarUrl == null || avatarUrl!.isEmpty)
-                    ? Text(
-                        displayName.isNotEmpty
-                            ? displayName[0].toUpperCase()
-                            : 'C',
-                        style: AppTheme.serifStyle(
-                          fontSize: 18,
-                          color: AppColors.notebookWhite,
-                        ),
-                      )
-                    : null,
+                fontSize: 18,
               ),
               const SizedBox(width: 12),
               Expanded(

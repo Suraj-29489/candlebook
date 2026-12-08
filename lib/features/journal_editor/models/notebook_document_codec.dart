@@ -1,6 +1,7 @@
 import 'dart:convert';
 import 'dart:typed_data';
 import 'package:candlebook/features/journal_editor/models/canvas_image_item.dart';
+import 'package:candlebook/shared/models/journal_image_model.dart';
 
 class InlineDocumentImageMeta {
   const InlineDocumentImageMeta({
@@ -9,6 +10,9 @@ class InlineDocumentImageMeta {
     required this.mimeType,
     required this.extension,
     required this.isDataUri,
+    this.storagePath,
+    this.displayWidth,
+    this.sizePreset,
     this.bytes,
   });
 
@@ -17,6 +21,9 @@ class InlineDocumentImageMeta {
   final String mimeType;
   final String extension;
   final bool isDataUri;
+  final String? storagePath;
+  final double? displayWidth;
+  final String? sizePreset;
   final Uint8List? bytes;
 }
 
@@ -30,9 +37,10 @@ class DecodedNotebookDocument {
   final List<CanvasImageItem> canvasImages;
 }
 
-/// Encodes and decodes notebook entries containing both Flutter Quill Delta
-/// operations and free-positioned canvas images, while remaining 100% compatible
-/// with legacy plain-delta JSON arrays and Website Quill v2 deltas.
+/// Encodes, decodes, sanitizes, and heals Candlebook notebook documents.
+/// Ensures all images are locked into clean in-flow block nodes (`candlebook_image`
+/// or inline `image`) without erratic floating/absolute positioning, while keeping
+/// full backward-compatibility with legacy `canvasImages` and Website Quill v2 deltas.
 class NotebookDocumentCodec {
   NotebookDocumentCodec._();
 
@@ -104,6 +112,25 @@ class NotebookDocumentCodec {
     'justify',
   };
 
+  static String sizePresetFromWidth(double? width) {
+    final w = width ?? 360.0;
+    if (w <= 270.0) return 'S';
+    if (w <= 460.0) return 'M';
+    return 'L';
+  }
+
+  static double widthForSizePreset(String? preset, {double maxWidth = 560.0}) {
+    switch ((preset ?? 'M').toUpperCase()) {
+      case 'S':
+        return 220.0.clamp(160.0, maxWidth);
+      case 'L':
+        return 520.0.clamp(180.0, maxWidth);
+      case 'M':
+      default:
+        return 360.0.clamp(180.0, maxWidth);
+    }
+  }
+
   static DecodedNotebookDocument decode(String rawContentJson) {
     try {
       dynamic decoded = jsonDecode(rawContentJson);
@@ -149,9 +176,180 @@ class NotebookDocumentCodec {
     );
   }
 
+  /// Self-healing normalizer:
+  /// 1. Normalizes any malformed/floating image embeds into clean in-flow block nodes.
+  /// 2. Migrates any legacy floating `canvasImages` cleanly into in-flow block nodes
+  ///    at the end of `deltaOps` (preserving every image without deletion).
+  /// 3. Appends any orphaned [extraImages] for the same date that are missing
+  ///    from `deltaOps` cleanly at the end of the document.
+  static ({
+    List<dynamic> deltaOps,
+    String contentJson,
+    String plainText,
+    bool changed,
+  }) healToInFlowDocument(
+    String rawContentJson, {
+    List<JournalImageRecord> extraImages = const [],
+    Set<String> deletedImageIds = const {},
+  }) {
+    final decoded = decode(rawContentJson);
+    final ops = List<dynamic>.from(decoded.deltaOps);
+    var changed = decoded.canvasImages.isNotEmpty;
+
+    final existingImageIds = <String>{
+      for (final ii in extractInlineImages(ops)) ii.imageId,
+    };
+
+    void appendInFlowBlock({
+      required String imageId,
+      required String storagePath,
+      double? displayWidth,
+      String? sizePreset,
+    }) {
+      if (imageId.isEmpty ||
+          deletedImageIds.contains(imageId) ||
+          !existingImageIds.add(imageId)) {
+        return;
+      }
+      if (ops.isNotEmpty) {
+        final lastInsert = ops.last['insert'];
+        if (lastInsert is! String || !lastInsert.endsWith('\n')) {
+          ops.add(<String, dynamic>{'insert': '\n'});
+        }
+      }
+      final w = (displayWidth ?? 360.0).clamp(160.0, 560.0).toDouble();
+      final preset = sizePreset ?? sizePresetFromWidth(w);
+      final payload = jsonEncode({
+        'imageId': imageId,
+        'storagePath': storagePath,
+        'displayWidth': w,
+        'sizePreset': preset,
+      });
+      ops.add(<String, dynamic>{
+        'insert': <String, dynamic>{
+          'custom': jsonEncode({'candlebook_image': payload}),
+        },
+      });
+      ops.add(<String, dynamic>{'insert': '\n'});
+      changed = true;
+    }
+
+    // Migrate legacy floating canvasImages into locked-in-flow block nodes
+    // ordered vertically by their previous Y position so visual order stays intact.
+    if (decoded.canvasImages.isNotEmpty) {
+      final sorted = [...decoded.canvasImages]
+        ..sort((a, b) {
+          final dy = a.y.compareTo(b.y);
+          return dy != 0 ? dy : a.zIndex.compareTo(b.zIndex);
+        });
+      for (final ci in sorted) {
+        appendInFlowBlock(
+          imageId: ci.imageId,
+          storagePath: ci.storagePath,
+          displayWidth: ci.width,
+          sizePreset: sizePresetFromWidth(ci.width),
+        );
+      }
+    }
+
+    // Re-anchor any orphaned date images that exist in SQLite/Drive/Gallery
+    // but were dropped or broken in the body.
+    for (final rec in extraImages) {
+      if (rec.deletedAt != null) continue;
+      appendInFlowBlock(
+        imageId: rec.id,
+        storagePath: rec.storagePath,
+        displayWidth: rec.displayWidth ?? 360.0,
+        sizePreset: sizePresetFromWidth(rec.displayWidth),
+      );
+    }
+
+    final sanitized = sanitizeDeltaOps(ops);
+    final encoded = encode(deltaOps: sanitized, canvasImages: const []);
+    final plain = deltaOpsToPlainText(sanitized);
+    if (encoded != rawContentJson) {
+      changed = true;
+    }
+    return (
+      deltaOps: sanitized,
+      contentJson: encoded,
+      plainText: plain,
+      changed: changed,
+    );
+  }
+
+  /// Combines two diverged documents cleanly into a single in-flow document,
+  /// preserving text from both separated by a divider and keeping the deduplicated
+  /// union of all images without dropping or duplicating any screenshot.
+  static ({String contentJson, String plainText}) mergeDocuments({
+    required String localJson,
+    required String remoteJson,
+  }) {
+    final localHealed = healToInFlowDocument(localJson);
+    final remoteHealed = healToInFlowDocument(remoteJson);
+    final localImgIds = {
+      for (final im in extractInlineImages(localHealed.deltaOps)) im.imageId,
+    };
+
+    final dedupedRemoteOps = <dynamic>[];
+    for (final rawOp in remoteHealed.deltaOps) {
+      final imgs = extractInlineImages([rawOp]);
+      if (imgs.isEmpty) {
+        dedupedRemoteOps.add(rawOp);
+      } else if (imgs.any((im) => !localImgIds.contains(im.imageId))) {
+        dedupedRemoteOps.add(rawOp);
+      }
+    }
+
+    final mergedOps = <dynamic>[
+      ...localHealed.deltaOps,
+      {'insert': '\n'},
+      {
+        'insert': <String, dynamic>{
+          'custom': jsonEncode({'candlebook_divider': true}),
+        },
+      },
+      {
+        'insert': '\n— Merged Version From Other Device —\n',
+        'attributes': {'italic': true},
+      },
+      ...dedupedRemoteOps,
+    ];
+
+    final normalized = sanitizeDeltaOps(mergedOps);
+    return (
+      contentJson: encode(deltaOps: normalized, canvasImages: const []),
+      plainText: deltaOpsToPlainText(normalized),
+    );
+  }
+
+  /// Extracts readable plain text from Quill Delta ops without throwing.
+  static String deltaOpsToPlainText(List<dynamic> deltaOps) {
+    final buf = StringBuffer();
+    for (final rawOp in deltaOps) {
+      if (rawOp is! Map) continue;
+      final ins = rawOp['insert'];
+      if (ins is String) {
+        buf.write(ins);
+      } else if (ins is Map) {
+        if (ins.containsKey('candlebook_divider')) {
+          buf.write('\n---\n');
+        } else if (ins['custom'] is String) {
+          try {
+            final parsed = jsonDecode(ins['custom'] as String);
+            if (parsed is Map && parsed.containsKey('candlebook_divider')) {
+              buf.write('\n---\n');
+            }
+          } catch (_) {}
+        }
+      }
+    }
+    return buf.toString().trim();
+  }
+
   /// Sanitizes arbitrary Quill Delta operations (including Website Quill v2 CSS
   /// attributes and block embeds) so `flutter_quill` never throws during parse,
-  /// style resolution, or rendering.
+  /// style resolution, or rendering, and strips any floating/position attributes.
   static List<dynamic> sanitizeDeltaOps(List<dynamic> rawOps) {
     final ops = <Map<String, dynamic>>[];
 
@@ -161,13 +359,30 @@ class NotebookDocumentCodec {
 
       final dynamic rawInsert = rawOp['insert'];
       dynamic cleanInsert;
+      var isBlockEmbed = false;
 
       if (rawInsert is String) {
         cleanInsert = rawInsert;
       } else if (rawInsert is Map) {
         cleanInsert = _sanitizeEmbedInsert(rawInsert);
         if (cleanInsert == null) continue;
+        isBlockEmbed = true;
       } else {
+        continue;
+      }
+
+      if (isBlockEmbed) {
+        // Guarantee block embeds sit cleanly on their own line so they never
+        // float or merge into adjacent text paragraphs.
+        if (ops.isNotEmpty) {
+          final prevIns = ops.last['insert'];
+          if (prevIns is Map) {
+            ops.add(<String, dynamic>{'insert': '\n'});
+          } else if (prevIns is String && !prevIns.endsWith('\n')) {
+            ops.add(<String, dynamic>{'insert': '\n'});
+          }
+        }
+        ops.add(<String, dynamic>{'insert': cleanInsert});
         continue;
       }
 
@@ -207,18 +422,36 @@ class NotebookDocumentCodec {
 
     if (map.containsKey('candlebook_image')) {
       final raw = map['candlebook_image'];
-      final data = raw is String ? raw : jsonEncode(raw);
+      final normalized = _normalizeCandlebookImagePayload(raw);
       return <String, dynamic>{
-        'custom': jsonEncode({'candlebook_image': data}),
+        'custom': jsonEncode({'candlebook_image': jsonEncode(normalized)}),
       };
     }
 
     if (map.containsKey('custom')) {
       final val = map['custom'];
       if (val is String) {
+        try {
+          final parsed = jsonDecode(val);
+          if (parsed is Map && parsed.containsKey('candlebook_image')) {
+            final normalized =
+                _normalizeCandlebookImagePayload(parsed['candlebook_image']);
+            return <String, dynamic>{
+              'custom':
+                  jsonEncode({'candlebook_image': jsonEncode(normalized)}),
+            };
+          }
+        } catch (_) {}
         return <String, dynamic>{'custom': val};
       }
       if (val is Map) {
+        if (val.containsKey('candlebook_image')) {
+          final normalized =
+              _normalizeCandlebookImagePayload(val['candlebook_image']);
+          return <String, dynamic>{
+            'custom': jsonEncode({'candlebook_image': jsonEncode(normalized)}),
+          };
+        }
         return <String, dynamic>{'custom': jsonEncode(val)};
       }
       return null;
@@ -229,6 +462,37 @@ class NotebookDocumentCodec {
     final firstVal = map.values.first;
     return <String, dynamic>{
       firstKey: firstVal is String ? firstVal : jsonEncode(firstVal),
+    };
+  }
+
+  static Map<String, dynamic> _normalizeCandlebookImagePayload(dynamic raw) {
+    Map<dynamic, dynamic> src = const {};
+    if (raw is Map) {
+      src = raw;
+    } else if (raw is String && raw.trim().isNotEmpty) {
+      try {
+        final decoded = jsonDecode(raw);
+        if (decoded is Map) src = decoded;
+      } catch (_) {}
+    }
+    final imageId = (src['imageId'] ?? src['id'] ?? '').toString().trim();
+    final storagePath = (src['storagePath'] ?? '').toString().trim();
+    final rawWidth = (src['displayWidth'] ?? src['width']) as num?;
+    final displayWidth =
+        rawWidth != null && rawWidth.isFinite && rawWidth > 0
+            ? rawWidth.toDouble().clamp(160.0, 680.0)
+            : 360.0;
+    final preset =
+        (src['sizePreset'] as String?)?.trim().toUpperCase().isNotEmpty == true
+            ? (src['sizePreset'] as String).trim().toUpperCase()
+            : sizePresetFromWidth(displayWidth);
+    final caption = (src['caption'] as String?)?.trim();
+    return {
+      'imageId': imageId,
+      'storagePath': storagePath,
+      'displayWidth': displayWidth,
+      'sizePreset': preset,
+      if (caption != null && caption.isNotEmpty) 'caption': caption,
     };
   }
 
@@ -312,8 +576,8 @@ class NotebookDocumentCodec {
           break;
 
         default:
-          // Drop unknown attributes from external HTML pastes so Flutter Quill
-          // never triggers unexpected rendering assertions.
+          // Drop unknown/floating CSS/layout attributes (`float`, `position`, `x`, `y`,
+          // `style`, etc.) so images and text stay cleanly in-flow.
           break;
       }
     });
@@ -495,17 +759,8 @@ class NotebookDocumentCodec {
         } catch (_) {}
       }
       if (customImg != null) {
-        String imgId = '';
-        if (customImg is Map) {
-          imgId = (customImg['imageId'] as String?)?.trim() ?? '';
-        } else if (customImg is String) {
-          try {
-            final m = jsonDecode(customImg);
-            if (m is Map) {
-              imgId = (m['imageId'] as String?)?.trim() ?? '';
-            }
-          } catch (_) {}
-        }
+        final normalized = _normalizeCandlebookImagePayload(customImg);
+        final imgId = (normalized['imageId'] as String?) ?? '';
         if (imgId.isNotEmpty && seen.add(imgId)) {
           result.add(
             InlineDocumentImageMeta(
@@ -514,6 +769,9 @@ class NotebookDocumentCodec {
               mimeType: 'image/webp',
               extension: 'webp',
               isDataUri: false,
+              storagePath: normalized['storagePath'] as String?,
+              displayWidth: (normalized['displayWidth'] as num?)?.toDouble(),
+              sizePreset: normalized['sizePreset'] as String?,
             ),
           );
         }
@@ -523,9 +781,23 @@ class NotebookDocumentCodec {
     return result;
   }
 
+  /// Extracts all referenced image IDs (inline + any legacy canvasImages).
+  static List<String> extractAllImageIds(String rawContentJson) {
+    final decoded = decode(rawContentJson);
+    final ids = <String>[];
+    final seen = <String>{};
+    for (final ii in extractInlineImages(decoded.deltaOps)) {
+      if (seen.add(ii.imageId)) ids.add(ii.imageId);
+    }
+    for (final ci in decoded.canvasImages) {
+      if (seen.add(ci.imageId)) ids.add(ci.imageId);
+    }
+    return ids;
+  }
+
   static String encode({
     required List<dynamic> deltaOps,
-    required List<CanvasImageItem> canvasImages,
+    List<CanvasImageItem> canvasImages = const [],
   }) {
     final normalizedOps = sanitizeDeltaOps(deltaOps);
     if (canvasImages.isEmpty) {

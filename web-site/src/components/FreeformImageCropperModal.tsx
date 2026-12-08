@@ -8,6 +8,11 @@ import {
   RotateCw,
   X,
 } from 'lucide-react';
+import {
+  CHART_WEBP_QUALITY,
+  clampAspectDimensions,
+  MAX_CHART_IMAGE_DIMENSION,
+} from '@/lib/imageUtils';
 
 export interface CroppedImageResult {
   blob: Blob;
@@ -155,15 +160,18 @@ export function FreeformImageCropperModal({
       img.naturalHeight,
       Math.max(top + 4, Math.round(cropRect.bottom * img.naturalHeight))
     );
-    const cw = Math.max(4, right - left);
-    const ch = Math.max(4, bottom - top);
+    const rawW = Math.max(4, right - left);
+    const rawH = Math.max(4, bottom - top);
+    const target = clampAspectDimensions(rawW, rawH, MAX_CHART_IMAGE_DIMENSION);
 
     const canvas = document.createElement('canvas');
-    canvas.width = cw;
-    canvas.height = ch;
+    canvas.width = target.width;
+    canvas.height = target.height;
     const ctx = canvas.getContext('2d');
     if (!ctx) return null;
-    ctx.drawImage(img, left, top, cw, ch, 0, 0, cw, ch);
+    ctx.imageSmoothingEnabled = true;
+    ctx.imageSmoothingQuality = 'high';
+    ctx.drawImage(img, left, top, rawW, rawH, 0, 0, target.width, target.height);
 
     const blob = await new Promise<Blob>((resolve) => {
       canvas.toBlob(
@@ -178,7 +186,7 @@ export function FreeformImageCropperModal({
           );
         },
         'image/webp',
-        0.9
+        CHART_WEBP_QUALITY
       );
     });
 
@@ -192,8 +200,8 @@ export function FreeformImageCropperModal({
     return {
       blob,
       dataUrl,
-      width: cw,
-      height: ch,
+      width: target.width,
+      height: target.height,
       filename,
     };
   };

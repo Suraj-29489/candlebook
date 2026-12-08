@@ -14,39 +14,51 @@ class NotebookImageEmbedPayload {
     required this.imageId,
     required this.storagePath,
     this.displayWidth,
+    this.sizePreset,
     this.caption,
   });
 
   final String imageId;
   final String storagePath;
   final double? displayWidth;
+  final String? sizePreset;
   final String? caption;
 
-  String toJsonString() => jsonEncode({
-        'imageId': imageId,
-        'storagePath': storagePath,
-        if (displayWidth != null) 'displayWidth': displayWidth,
-        if (caption != null && caption!.isNotEmpty) 'caption': caption,
-      });
+  String toJsonString() {
+    final preset =
+        sizePreset ?? NotebookDocumentCodec.sizePresetFromWidth(displayWidth);
+    final width =
+        displayWidth ?? NotebookDocumentCodec.widthForSizePreset(preset);
+    return jsonEncode({
+      'imageId': imageId,
+      'storagePath': storagePath,
+      'displayWidth': width,
+      'sizePreset': preset,
+      if (caption != null && caption!.isNotEmpty) 'caption': caption,
+    });
+  }
 
   static NotebookImageEmbedPayload? tryParse(dynamic data) {
     try {
+      Map<dynamic, dynamic>? map;
       if (data is String) {
         final decoded = jsonDecode(data);
-        if (decoded is Map<String, dynamic>) {
-          return NotebookImageEmbedPayload(
-            imageId: (decoded['imageId'] as String?) ?? '',
-            storagePath: (decoded['storagePath'] as String?) ?? '',
-            displayWidth: (decoded['displayWidth'] as num?)?.toDouble(),
-            caption: decoded['caption'] as String?,
-          );
-        }
+        if (decoded is Map) map = decoded;
       } else if (data is Map) {
+        map = data;
+      }
+      if (map != null) {
+        final w = (map['displayWidth'] as num?)?.toDouble();
+        final rawPreset = map['sizePreset'] as String?;
+        final preset = (rawPreset != null && rawPreset.isNotEmpty)
+            ? rawPreset.toUpperCase()
+            : NotebookDocumentCodec.sizePresetFromWidth(w);
         return NotebookImageEmbedPayload(
-          imageId: (data['imageId'] as String?) ?? '',
-          storagePath: (data['storagePath'] as String?) ?? '',
-          displayWidth: (data['displayWidth'] as num?)?.toDouble(),
-          caption: data['caption'] as String?,
+          imageId: (map['imageId'] as String?) ?? '',
+          storagePath: (map['storagePath'] as String?) ?? '',
+          displayWidth: w ?? NotebookDocumentCodec.widthForSizePreset(preset),
+          sizePreset: preset,
+          caption: map['caption'] as String?,
         );
       }
     } catch (_) {}
@@ -54,13 +66,14 @@ class NotebookImageEmbedPayload {
   }
 }
 
-/// Custom Quill EmbedBuilder rendering cropped inline screenshots directly
-/// between paragraphs, with resize, replace, delete, and upload-retry controls.
+/// Custom Quill EmbedBuilder rendering locked in-flow block screenshots
+/// between paragraphs, with S/M/L/Full presets, Crop, Replace, Zoom & Remove.
 class NotebookImageEmbedBuilder extends EmbedBuilder {
   NotebookImageEmbedBuilder({
     required this.onResize,
     required this.onReplace,
     required this.onDelete,
+    this.onCrop,
   });
 
   static const String embedType = 'candlebook_image';
@@ -78,6 +91,10 @@ class NotebookImageEmbedBuilder extends EmbedBuilder {
     int offset,
     NotebookImageEmbedPayload payload,
   ) onDelete;
+  final Future<void> Function(
+    int offset,
+    NotebookImageEmbedPayload payload,
+  )? onCrop;
 
   @override
   String get key => embedType;
@@ -96,6 +113,9 @@ class NotebookImageEmbedBuilder extends EmbedBuilder {
       payload: payload,
       readOnly: embedContext.readOnly,
       onResize: (w) => onResize(embedContext.node.offset, payload, w),
+      onCrop: onCrop == null
+          ? null
+          : () => onCrop!(embedContext.node.offset, payload),
       onReplace: () => onReplace(embedContext.node.offset, payload),
       onDelete: () => onDelete(embedContext.node.offset, payload),
     );
@@ -109,11 +129,13 @@ class _InlineNotebookImageCard extends ConsumerStatefulWidget {
     required this.onResize,
     required this.onReplace,
     required this.onDelete,
+    this.onCrop,
   });
 
   final NotebookImageEmbedPayload payload;
   final bool readOnly;
   final Future<void> Function(double nextWidth) onResize;
+  final Future<void> Function()? onCrop;
   final Future<void> Function() onReplace;
   final Future<void> Function() onDelete;
 
@@ -365,20 +387,48 @@ class _InlineNotebookImageCardState
                           children: [
                             _SizeChip(
                               label: 'S',
-                              onTap: () => widget.onResize(220),
+                              isActive: (widget.payload.sizePreset ??
+                                      NotebookDocumentCodec.sizePresetFromWidth(
+                                          targetWidth)) ==
+                                  'S',
+                              onTap: () => widget.onResize(
+                                NotebookDocumentCodec.widthForSizePreset('S',
+                                    maxWidth: maxAvailWidth),
+                              ),
                             ),
                             _SizeChip(
                               label: 'M',
-                              onTap: () => widget.onResize(360),
+                              isActive: (widget.payload.sizePreset ??
+                                      NotebookDocumentCodec.sizePresetFromWidth(
+                                          targetWidth)) ==
+                                  'M',
+                              onTap: () => widget.onResize(
+                                NotebookDocumentCodec.widthForSizePreset('M',
+                                    maxWidth: maxAvailWidth),
+                              ),
                             ),
                             _SizeChip(
                               label: 'L',
-                              onTap: () => widget.onResize(520),
+                              isActive: (widget.payload.sizePreset ??
+                                      NotebookDocumentCodec.sizePresetFromWidth(
+                                          targetWidth)) ==
+                                  'L',
+                              onTap: () => widget.onResize(
+                                NotebookDocumentCodec.widthForSizePreset('L',
+                                    maxWidth: maxAvailWidth),
+                              ),
                             ),
                             _SizeChip(
                               label: 'Full',
+                              isActive: targetWidth >= maxAvailWidth - 12,
                               onTap: () => widget.onResize(maxAvailWidth),
                             ),
+                            if (widget.onCrop != null)
+                              TextButton.icon(
+                                onPressed: widget.onCrop,
+                                icon: const Icon(Icons.crop_rounded, size: 16),
+                                label: const Text('Crop'),
+                              ),
                             TextButton.icon(
                               onPressed: widget.onReplace,
                               icon: const Icon(Icons.crop_rotate_rounded,
@@ -410,10 +460,15 @@ class _InlineNotebookImageCardState
 }
 
 class _SizeChip extends StatelessWidget {
-  const _SizeChip({required this.label, required this.onTap});
+  const _SizeChip({
+    required this.label,
+    required this.onTap,
+    this.isActive = false,
+  });
 
   final String label;
   final VoidCallback onTap;
+  final bool isActive;
 
   @override
   Widget build(BuildContext context) {
@@ -423,16 +478,18 @@ class _SizeChip extends StatelessWidget {
       child: Container(
         padding: const EdgeInsets.symmetric(horizontal: 9, vertical: 5),
         decoration: BoxDecoration(
-          color: AppColors.notebookWhite,
+          color: isActive ? AppColors.deepBrown : AppColors.notebookWhite,
           borderRadius: BorderRadius.circular(8),
-          border: Border.all(color: AppColors.subtleBorder),
+          border: Border.all(
+            color: isActive ? AppColors.deepBrown : AppColors.subtleBorder,
+          ),
         ),
         child: Text(
           label,
           style: AppTheme.sansStyle(
             fontSize: 11.5,
             fontWeight: FontWeight.w700,
-            color: AppColors.deepBrown,
+            color: isActive ? Colors.white : AppColors.deepBrown,
           ),
         ),
       ),

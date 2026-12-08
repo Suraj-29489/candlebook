@@ -8,6 +8,7 @@ import 'package:candlebook/core/theme/app_theme.dart';
 import 'package:candlebook/core/utilities/date_utils.dart';
 import 'package:candlebook/shared/providers/app_providers.dart';
 import 'package:candlebook/shared/widgets/app_brand_icon.dart';
+import 'package:candlebook/shared/widgets/user_avatar.dart';
 
 /// Responsive navigation shell:
 /// - Website (and desktop widths): Left editorial sidebar with Calendar,
@@ -136,7 +137,9 @@ class _WebsiteDesktopShell extends ConsumerWidget {
                     padding: const EdgeInsets.symmetric(horizontal: 16),
                     child: FilledButton.icon(
                       onPressed: () {
-                        final key = JournalDateUtils.toDateKey(DateTime.now());
+                        final key = JournalDateUtils.toDateKey(
+                          JournalDateUtils.todayIst(),
+                        );
                         context.push('/editor/$key');
                       },
                       icon: const Icon(Icons.edit_note_rounded, size: 19),
@@ -189,18 +192,16 @@ class _WebsiteDesktopShell extends ConsumerWidget {
                       padding: const EdgeInsets.all(14),
                       child: Row(
                         children: [
-                          CircleAvatar(
+                          UserAvatar(
+                            avatarUrl: user.isLocalOnly ? null : user.avatarUrl,
+                            displayName: user.displayName,
+                            fallbackInitial: user.isLocalOnly
+                                ? 'L'
+                                : (user.displayName.isNotEmpty
+                                    ? user.displayName[0]
+                                    : 'S'),
                             radius: 17,
-                            backgroundColor: AppColors.deepBrown,
-                            child: Text(
-                              user.displayName.isNotEmpty
-                                  ? user.displayName[0].toUpperCase()
-                                  : 'J',
-                              style: AppTheme.serifStyle(
-                                fontSize: 14,
-                                color: AppColors.notebookWhite,
-                              ),
-                            ),
+                            fontSize: 14,
                           ),
                           const SizedBox(width: 10),
                           Expanded(
@@ -275,7 +276,9 @@ class _WebsiteMobileBrowserShell extends StatelessWidget {
           IconButton(
             tooltip: "Write Today's Journal",
             onPressed: () {
-              final key = JournalDateUtils.toDateKey(DateTime.now());
+              final key = JournalDateUtils.toDateKey(
+                JournalDateUtils.todayIst(),
+              );
               context.push('/editor/$key');
             },
             icon: const Icon(Icons.edit_note_rounded),

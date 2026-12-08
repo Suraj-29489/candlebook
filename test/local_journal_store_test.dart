@@ -216,7 +216,8 @@ void main() {
     expect(rawRow.contentJson.length, lessThan(rawJson.length));
 
     final restored = await store.getEntryById(saved.id);
-    expect(restored?.contentJson, rawJson);
+    expect(restored?.contentJson, saved.contentJson);
+    expect(restored?.contentJson, contains('Disciplined execution on pullback setup.'));
 
     final bytesAfterCompact = await store.compactOfflineStorage('local-guest');
     expect(bytesAfterCompact, greaterThan(0));

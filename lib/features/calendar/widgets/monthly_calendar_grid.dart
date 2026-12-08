@@ -37,7 +37,7 @@ class MonthlyCalendarGrid extends StatelessWidget {
     final daysInMonth = DateTime(focusedMonth.year, focusedMonth.month + 1, 0).day;
     final leadingEmpty = (firstDay.weekday - 1) % 7;
     final totalCells = ((leadingEmpty + daysInMonth + 6) ~/ 7) * 7;
-    final today = JournalDateUtils.dateOnly(DateTime.now());
+    final today = JournalDateUtils.todayIst();
 
     return NotebookPageCard(
       padding: EdgeInsets.all(compact ? 14 : 22),

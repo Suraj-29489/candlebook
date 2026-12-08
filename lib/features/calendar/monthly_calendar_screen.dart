@@ -66,6 +66,8 @@ class _MonthlyCalendarScreenState extends ConsumerState<MonthlyCalendarScreen> {
     final user = ref.watch(activeUserProvider);
     final prefs = ref.watch(appPreferencesProvider);
     final syncState = ref.watch(syncControllerProvider);
+    final driveState = ref.watch(googleDriveBackupProvider);
+    final isOnline = ref.watch(onlineStatusProvider);
     final entries = ref.watch(journalEntriesProvider).value ?? const <JournalEntry>[];
 
     final byDateKey = <String, JournalEntry>{
@@ -85,9 +87,9 @@ class _MonthlyCalendarScreenState extends ConsumerState<MonthlyCalendarScreen> {
     final width = MediaQuery.sizeOf(context).width;
     final isWide = width >= 980;
 
-    final syncBadgeState = syncState.isSyncing
+    final syncBadgeState = (syncState.isSyncing || driveState.isBackingUp)
         ? SyncIndicatorState.syncing
-        : (user.isLocalOnly
+        : ((user.isLocalOnly || !isOnline)
             ? SyncIndicatorState.offlineDraft
             : SyncIndicatorState.synced);
 
@@ -129,7 +131,9 @@ class _MonthlyCalendarScreenState extends ConsumerState<MonthlyCalendarScreen> {
                             ),
                           ),
                           Text(
-                            JournalDateUtils.formatReadableDate(DateTime.now()),
+                            JournalDateUtils.formatReadableDate(
+                              JournalDateUtils.todayIst(),
+                            ),
                             style: AppTheme.sansStyle(
                               fontSize: 13.5,
                               color: AppColors.mutedInk,
@@ -151,7 +155,9 @@ class _MonthlyCalendarScreenState extends ConsumerState<MonthlyCalendarScreen> {
                                     .syncNow(interactive: true),
                           ),
                           FilledButton.icon(
-                            onPressed: () => _openEditorForDate(DateTime.now()),
+                            onPressed: () => _openEditorForDate(
+                              JournalDateUtils.todayIst(),
+                            ),
                             icon: const Icon(Icons.edit_note_rounded, size: 20),
                             label: const Text("Write Today's Journal"),
                           ),

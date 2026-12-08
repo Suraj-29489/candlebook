@@ -27,10 +27,10 @@ import {
   Trash2,
   Underline,
   Undo2,
+  X,
 } from 'lucide-react';
 import 'quill/dist/quill.core.css';
 import { AppShell } from '@/components/AppShell';
-import { CanvasImageLayer } from '@/components/CanvasImageLayer';
 import { ConflictResolutionModal } from '@/components/ConflictResolutionModal';
 import {
   CroppedImageResult,
@@ -44,14 +44,18 @@ import {
   formatReadableDate,
   fromDateKey,
   toDateKey,
+  toIstDateKey,
 } from '@/lib/dateUtils';
+import { convertImageToWebp } from '@/lib/imageUtils';
 import {
-  decodeNotebookDocument,
   deltaToPlainText,
   encodeNotebookDocument,
+  healToInFlowDocument,
+  normalizeImageBlockPayload,
+  sizePresetFromWidth,
+  widthForSizePreset,
 } from '@/lib/notebookCodec';
 import {
-  CanvasImageItem,
   ConflictChoice,
   ConflictRemoteVersion,
   JournalEntry,
@@ -60,7 +64,7 @@ import {
 
 type QuillInstance = import('quill').default;
 
-let quillDividerRegistered = false;
+let quillCustomBlotsRegistered = false;
 
 export function RuledJournalEditor({ dateKey }: { dateKey: string }) {
   const router = useRouter();
@@ -94,8 +98,6 @@ export function RuledJournalEditor({ dateKey }: { dateKey: string }) {
   const [showMarginLine, setShowMarginLine] = useState(
     preferences.defaultMarginLine
   );
-  const [canvasImages, setCanvasImages] = useState<CanvasImageItem[]>([]);
-  const [selectedCanvasId, setSelectedCanvasId] = useState<string | null>(null);
   const [plainText, setPlainText] = useState('');
   const [opsState, setOpsState] = useState<QuillDeltaOp[]>([{ insert: '\n' }]);
 
@@ -108,51 +110,51 @@ export function RuledJournalEditor({ dateKey }: { dateKey: string }) {
   const [showHighlightMenu, setShowHighlightMenu] = useState(false);
   const [activeFormats, setActiveFormats] = useState<Record<string, unknown>>({});
 
-  // Cropper & Conflict modals
+  // Cropper, Lightbox & Conflict modals
   const [cropTask, setCropTask] = useState<{
     source: File | string;
     filename: string | null;
-    targetItem?: CanvasImageItem;
+    targetImageId?: string;
+    targetPreset?: 'S' | 'M' | 'L';
   } | null>(null);
-  const [replaceTargetItem, setReplaceTargetItem] =
-    useState<CanvasImageItem | null>(null);
+  const [replaceTargetImageId, setReplaceTargetImageId] = useState<
+    string | null
+  >(null);
+  const [zoomImageUrl, setZoomImageUrl] = useState<string | null>(null);
   const [showConflictModal, setShowConflictModal] = useState(false);
 
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const paperSurfaceRef = useRef<HTMLDivElement | null>(null);
   const quillHostRef = useRef<HTMLDivElement | null>(null);
   const quillRef = useRef<QuillInstance | null>(null);
-  const [paperWidth, setPaperWidth] = useState(740);
   const loadedEntrySignatureRef = useRef<string>('');
   const suppressQuillChangeRef = useRef(false);
   const autoSaveTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const healedEntryIdsRef = useRef<Set<string>>(new Set());
 
   const paperTheme = PAPER_THEME_CONFIG[preferences.themePaperTone];
 
-  // Observe surface width for responsive canvas image clamping
-  useEffect(() => {
-    const el = paperSurfaceRef.current;
-    if (!el || typeof ResizeObserver === 'undefined') return;
-    const ro = new ResizeObserver((list) => {
-      for (const entry of list) {
-        setPaperWidth(entry.contentRect.width);
-      }
-    });
-    ro.observe(el);
-    return () => ro.disconnect();
-  }, []);
-
+  // Hydrate all in-flow image elements whenever URLs or ops change
   useEffect(() => {
     const host = quillHostRef.current;
     if (!host) return;
-    const imgs = host.querySelectorAll<HTMLImageElement>('img[src^="candlebook://image/"]');
+    const imgs = host.querySelectorAll<HTMLImageElement>(
+      'img[data-cb-image-id], img[src^="candlebook://image/"]'
+    );
     imgs.forEach((imgEl) => {
+      const dataId = imgEl.getAttribute('data-cb-image-id');
       const rawSrc = imgEl.getAttribute('src') || '';
-      const imgId = rawSrc.replace('candlebook://image/', '').trim();
+      const imgId =
+        dataId ||
+        (rawSrc.startsWith('candlebook://image/')
+          ? rawSrc.replace('candlebook://image/', '').trim()
+          : '');
       if (!imgId) return;
       const resolved = imageDataUrls[imgId];
       if (resolved) {
-        imgEl.setAttribute('src', resolved);
+        if (imgEl.getAttribute('src') !== resolved) {
+          imgEl.setAttribute('src', resolved);
+        }
       } else {
         void loadImageUrl(imgId).then((url) => {
           if (url && imgEl.isConnected) {
@@ -163,7 +165,7 @@ export function RuledJournalEditor({ dateKey }: { dateKey: string }) {
     });
   }, [opsState, imageDataUrls, loadImageUrl]);
 
-  // Initialize Quill browser editor once
+  // Register custom locked-in-flow Quill 2 embeds and initialize editor once
   useEffect(() => {
     let active = true;
     const mountEl = quillHostRef.current;
@@ -173,18 +175,146 @@ export function RuledJournalEditor({ dateKey }: { dateKey: string }) {
       const QuillModule = (await import('quill')).default;
       if (!active || !quillHostRef.current || quillRef.current) return;
 
-      if (!quillDividerRegistered) {
+      if (!quillCustomBlotsRegistered) {
         // eslint-disable-next-line @typescript-eslint/no-explicit-any
         const Embed = QuillModule.import('blots/block/embed') as any;
+
         class CandlebookDividerBlot extends Embed {
           static blotName = 'candlebook_divider';
           static tagName = 'div';
           static className = 'cb-divider-blot';
         }
+
+        class CandlebookImageBlot extends Embed {
+          static blotName = 'candlebook_image';
+          static tagName = 'div';
+          static className = 'cb-inline-image-block';
+
+          static create(value: unknown) {
+            const node = super.create() as HTMLElement;
+            const norm = normalizeImageBlockPayload(value);
+            const imageId = norm?.imageId ?? '';
+            const storagePath = norm?.storagePath ?? '';
+            const preset =
+              norm?.sizePreset ?? sizePresetFromWidth(norm?.displayWidth);
+            const displayWidth =
+              norm?.displayWidth ?? widthForSizePreset(preset);
+
+            node.setAttribute('contenteditable', 'false');
+            node.dataset.imageId = imageId;
+            node.dataset.storagePath = storagePath;
+            node.dataset.preset = preset;
+            node.dataset.displayWidth = String(displayWidth);
+
+            const frame = document.createElement('div');
+            frame.className = 'cb-inline-image-frame';
+            frame.style.width = `${displayWidth}px`;
+            frame.style.maxWidth = '100%';
+
+            const img = document.createElement('img');
+            img.setAttribute('data-cb-image-id', imageId);
+            img.setAttribute('src', `candlebook://image/${imageId}`);
+            img.setAttribute('alt', 'Trading chart screenshot');
+            img.setAttribute('draggable', 'false');
+            img.addEventListener('click', (ev) => {
+              ev.preventDefault();
+              ev.stopPropagation();
+              node.dispatchEvent(
+                new CustomEvent('cb-image-action', {
+                  bubbles: true,
+                  detail: { action: 'zoom', imageId, src: img.src },
+                })
+              );
+            });
+            frame.appendChild(img);
+
+            const toolbar = document.createElement('div');
+            toolbar.className = 'cb-inline-image-toolbar';
+
+            const sizeGroup = document.createElement('div');
+            sizeGroup.style.display = 'inline-flex';
+            sizeGroup.style.gap = '4px';
+            (['S', 'M', 'L'] as const).forEach((p) => {
+              const btn = document.createElement('button');
+              btn.type = 'button';
+              btn.className = 'cb-img-preset-btn';
+              btn.textContent = p;
+              btn.setAttribute('data-active', String(preset === p));
+              btn.addEventListener('click', (ev) => {
+                ev.preventDefault();
+                ev.stopPropagation();
+                node.dispatchEvent(
+                  new CustomEvent('cb-image-action', {
+                    bubbles: true,
+                    detail: { action: 'resize', imageId, preset: p },
+                  })
+                );
+              });
+              sizeGroup.appendChild(btn);
+            });
+
+            const actGroup = document.createElement('div');
+            actGroup.style.display = 'inline-flex';
+            actGroup.style.gap = '4px';
+
+            const mkAction = (
+              label: string,
+              action: 'crop' | 'replace' | 'remove',
+              danger = false
+            ) => {
+              const b = document.createElement('button');
+              b.type = 'button';
+              b.className = 'cb-img-action-btn';
+              b.textContent = label;
+              if (danger) b.setAttribute('data-danger', 'true');
+              b.addEventListener('click', (ev) => {
+                ev.preventDefault();
+                ev.stopPropagation();
+                node.dispatchEvent(
+                  new CustomEvent('cb-image-action', {
+                    bubbles: true,
+                    detail: { action, imageId, preset },
+                  })
+                );
+              });
+              return b;
+            };
+
+            actGroup.appendChild(mkAction('Crop', 'crop'));
+            actGroup.appendChild(mkAction('Replace', 'replace'));
+            actGroup.appendChild(mkAction('Remove', 'remove', true));
+
+            toolbar.appendChild(sizeGroup);
+            toolbar.appendChild(actGroup);
+            frame.appendChild(toolbar);
+            node.appendChild(frame);
+            return node;
+          }
+
+          static value(node: HTMLElement) {
+            const imageId = node.dataset.imageId ?? '';
+            const storagePath = node.dataset.storagePath ?? '';
+            const rawPreset = (node.dataset.preset ?? 'M').toUpperCase();
+            const sizePreset: 'S' | 'M' | 'L' =
+              rawPreset === 'S' || rawPreset === 'L' ? rawPreset : 'M';
+            const displayWidth =
+              Number.parseFloat(node.dataset.displayWidth ?? '') ||
+              widthForSizePreset(sizePreset);
+            return {
+              imageId,
+              storagePath,
+              displayWidth,
+              sizePreset,
+            };
+          }
+        }
+
         try {
           // eslint-disable-next-line @typescript-eslint/no-explicit-any
           QuillModule.register(CandlebookDividerBlot as any, true);
-          quillDividerRegistered = true;
+          // eslint-disable-next-line @typescript-eslint/no-explicit-any
+          QuillModule.register(CandlebookImageBlot as any, true);
+          quillCustomBlotsRegistered = true;
         } catch {
           // ignore if already registered
         }
@@ -233,10 +363,20 @@ export function RuledJournalEditor({ dateKey }: { dateKey: string }) {
 
       quillRef.current = q;
 
-      // Apply loaded content immediately once Quill is ready
+      const entryImgs = images.filter(
+        (im) =>
+          !im.deletedAt &&
+          (im.entryId === existingEntry?.id ||
+            toIstDateKey(im.createdAt) === dateKey)
+      );
       suppressQuillChangeRef.current = true;
-      const decoded = decodeNotebookDocument(existingEntry?.contentJson);
-      q.setContents(decoded.ops as Parameters<QuillInstance['setContents']>[0], 'silent');
+      const healed = healToInFlowDocument(existingEntry?.contentJson, {
+        extraImages: entryImgs,
+      });
+      q.setContents(
+        healed.ops as Parameters<QuillInstance['setContents']>[0],
+        'silent'
+      );
       suppressQuillChangeRef.current = false;
     };
 
@@ -248,72 +388,110 @@ export function RuledJournalEditor({ dateKey }: { dateKey: string }) {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
-  // Load entry state when dateKey or incoming synced entry changes (if not dirty)
+  // Load & self-heal entry state (migrating any legacy floating images or orphaned
+  // date images cleanly into locked in-flow block nodes without losing anything).
   useEffect(() => {
     if (!isReady) return;
+    const entryImgs = images.filter(
+      (im) =>
+        !im.deletedAt &&
+        (im.entryId === existingEntry?.id ||
+          toIstDateKey(im.createdAt) === dateKey)
+    );
     const sig = existingEntry
-      ? `${dateKey}:${existingEntry.id}:${existingEntry.updatedAt}:${existingEntry.syncStatus}`
+      ? `${dateKey}:${existingEntry.id}:${existingEntry.updatedAt}:${existingEntry.syncStatus}:${entryImgs.map((i) => i.id).join(',')}`
       : `${dateKey}:blank`;
     if (loadedEntrySignatureRef.current === sig || isDirty) return;
 
     loadedEntrySignatureRef.current = sig;
-    const decoded = decodeNotebookDocument(existingEntry?.contentJson);
+    const healed = healToInFlowDocument(existingEntry?.contentJson, {
+      extraImages: entryImgs,
+    });
     setTitle(existingEntry?.title ?? '');
     setMood(existingEntry?.mood ?? null);
     setSelectedTagIds(existingEntry?.tagIds ?? []);
     setShowMarginLine(
       existingEntry?.showMarginLine ?? preferences.defaultMarginLine
     );
-    setCanvasImages(decoded.canvasImages);
-    setOpsState(decoded.ops);
-    setPlainText(deltaToPlainText(decoded.ops));
+    setOpsState(healed.ops);
+    setPlainText(healed.plainText);
     setSaveStateLabel(existingEntry ? 'Saved' : 'Blank page');
 
     if (quillRef.current) {
       suppressQuillChangeRef.current = true;
       quillRef.current.setContents(
-        decoded.ops as Parameters<QuillInstance['setContents']>[0],
+        healed.ops as Parameters<QuillInstance['setContents']>[0],
         'silent'
       );
       quillRef.current.history?.clear();
       suppressQuillChangeRef.current = false;
     }
-  }, [dateKey, existingEntry, isDirty, isReady, preferences.defaultMarginLine]);
+
+    if (
+      existingEntry &&
+      healed.changed &&
+      !healedEntryIdsRef.current.has(existingEntry.id)
+    ) {
+      healedEntryIdsRef.current.add(existingEntry.id);
+      void saveEntry({
+        id: existingEntry.id,
+        entryDate: currentDate,
+        title: existingEntry.title,
+        contentJson: healed.contentJson,
+        plainText: existingEntry.plainText.trim() || healed.plainText,
+        mood: existingEntry.mood,
+        showMarginLine: existingEntry.showMarginLine,
+        tagIds: existingEntry.tagIds,
+        triggerSync: true,
+      });
+    }
+  }, [
+    currentDate,
+    dateKey,
+    existingEntry,
+    images,
+    isDirty,
+    isReady,
+    preferences.defaultMarginLine,
+    saveEntry,
+  ]);
 
   const performSave = useCallback(
-    async (triggerSync = true, overrideCanvasImages?: CanvasImageItem[]) => {
-      const currentOps = quillRef.current
-        ? ((quillRef.current.getContents().ops || []) as QuillDeltaOp[])
-        : opsState;
-      const encoded = encodeNotebookDocument(
-        currentOps,
-        overrideCanvasImages ?? canvasImages
-      );
-      const plain = deltaToPlainText(currentOps);
+    async (triggerSync = true, overrideOps?: QuillDeltaOp[]) => {
+      const currentOps =
+        overrideOps ??
+        (quillRef.current
+          ? ((quillRef.current.getContents().ops || []) as QuillDeltaOp[])
+          : opsState);
+      const rawEncoded = encodeNotebookDocument(currentOps, []);
+      const healed = healToInFlowDocument(rawEncoded);
 
       setSaveStateLabel('Saving...');
       const saved = await saveEntry({
         id: existingEntry?.id,
         entryDate: currentDate,
         title,
-        contentJson: encoded,
-        plainText: plain,
+        contentJson: healed.contentJson,
+        plainText: healed.plainText,
         mood,
         showMarginLine,
         tagIds: selectedTagIds,
         triggerSync,
       });
 
-      loadedEntrySignatureRef.current = `${dateKey}:${saved.id}:${saved.updatedAt}:${saved.syncStatus}`;
+      loadedEntrySignatureRef.current = `${dateKey}:${saved.id}:${saved.updatedAt}:${saved.syncStatus}:${images
+        .filter((i) => !i.deletedAt && i.entryId === saved.id)
+        .map((i) => i.id)
+        .join(',')}`;
       setIsDirty(false);
       setSaveStateLabel('Saved');
       return saved;
     },
     [
-      canvasImages,
       currentDate,
       dateKey,
       existingEntry?.id,
+      images,
       mood,
       opsState,
       saveEntry,
@@ -382,6 +560,233 @@ export function RuledJournalEditor({ dateKey }: { dateKey: string }) {
     markDirty();
   };
 
+  const insertLockedImageEmbed = useCallback(
+    (
+      imageId: string,
+      storagePath: string,
+      preset: 'S' | 'M' | 'L' = 'M'
+    ): QuillDeltaOp[] => {
+      const q = quillRef.current;
+      const width = widthForSizePreset(preset);
+      const embedPayload = {
+        imageId,
+        storagePath,
+        displayWidth: width,
+        sizePreset: preset,
+      };
+      if (!q) return opsState;
+
+      const range = q.getSelection(true);
+      let insertAt = range ? range.index : Math.max(0, q.getLength() - 1);
+      const beforeChar = insertAt > 0 ? q.getText(insertAt - 1, 1) : '\n';
+      if (beforeChar !== '\n') {
+        q.insertText(insertAt, '\n', 'user');
+        insertAt += 1;
+      }
+      q.insertEmbed(insertAt, 'candlebook_image', embedPayload, 'user');
+      q.insertText(insertAt + 1, '\n', 'user');
+      q.setSelection(insertAt + 2, 0, 'user');
+      return (q.getContents().ops || []) as QuillDeltaOp[];
+    },
+    [opsState]
+  );
+
+  const updateInlineImagePreset = useCallback(
+    async (imageId: string, preset: 'S' | 'M' | 'L') => {
+      const q = quillRef.current;
+      if (!q) return;
+      const ops = (q.getContents().ops || []) as QuillDeltaOp[];
+      const nextWidth = widthForSizePreset(preset);
+      let changed = false;
+      const nextOps = ops.map((op) => {
+        if (
+          op.insert &&
+          typeof op.insert === 'object' &&
+          'candlebook_image' in op.insert
+        ) {
+          const norm = normalizeImageBlockPayload(op.insert.candlebook_image);
+          if (norm && norm.imageId === imageId) {
+            changed = true;
+            return {
+              insert: {
+                candlebook_image: {
+                  ...norm,
+                  displayWidth: nextWidth,
+                  sizePreset: preset,
+                },
+              },
+            };
+          }
+        }
+        return op;
+      });
+      if (!changed) return;
+
+      suppressQuillChangeRef.current = true;
+      q.setContents(
+        nextOps as Parameters<QuillInstance['setContents']>[0],
+        'silent'
+      );
+      suppressQuillChangeRef.current = false;
+      setOpsState(nextOps);
+      setPlainText(deltaToPlainText(nextOps));
+      await performSave(true, nextOps);
+    },
+    [performSave]
+  );
+
+  const removeInlineImage = useCallback(
+    async (imageId: string) => {
+      const q = quillRef.current;
+      if (q) {
+        const ops = (q.getContents().ops || []) as QuillDeltaOp[];
+        const nextOps = ops.filter((op) => {
+          if (
+            op.insert &&
+            typeof op.insert === 'object' &&
+            'candlebook_image' in op.insert
+          ) {
+            const norm = normalizeImageBlockPayload(op.insert.candlebook_image);
+            return norm?.imageId !== imageId;
+          }
+          return true;
+        });
+        suppressQuillChangeRef.current = true;
+        q.setContents(
+          nextOps as Parameters<QuillInstance['setContents']>[0],
+          'silent'
+        );
+        suppressQuillChangeRef.current = false;
+        setOpsState(nextOps);
+        setPlainText(deltaToPlainText(nextOps));
+        await performSave(true, nextOps);
+      }
+      const imgRec = images.find((im) => im.id === imageId);
+      if (imgRec) void deleteImage(imgRec);
+    },
+    [deleteImage, images, performSave]
+  );
+
+  // Attach image paste / drop handlers & in-flow block action listeners on the editor host
+  useEffect(() => {
+    const host = quillHostRef.current;
+    if (!host) return;
+
+    const handleDirectBlobInsert = async (blobOrFile: Blob, name: string) => {
+      const ensuredEntry = existingEntry ?? (await performSave(false));
+      const webp = await convertImageToWebp(blobOrFile);
+      const added = await addImage({
+        entryId: ensuredEntry.id,
+        blobOrDataUrl: webp.blob,
+        width: webp.width,
+        height: webp.height,
+        filename: name.replace(/\.[^.]+$/, '') + `.${webp.extension}`,
+      });
+      const updatedOps = insertLockedImageEmbed(
+        added.id,
+        added.storagePath,
+        'M'
+      );
+      await performSave(true, updatedOps);
+    };
+
+    const onPaste = (e: ClipboardEvent) => {
+      const items = Array.from(e.clipboardData?.items ?? []);
+      const imgItem = items.find((it) => it.type.startsWith('image/'));
+      if (imgItem) {
+        const file = imgItem.getAsFile();
+        if (file) {
+          e.preventDefault();
+          e.stopPropagation();
+          void handleDirectBlobInsert(file, file.name || 'pasted-chart.webp');
+          return;
+        }
+      }
+      // Also guard against HTML clipboard with base64 <img> tags
+      const html = e.clipboardData?.getData('text/html') || '';
+      const dataMatch = html.match(/src=["'](data:image\/[^"']+)["']/i);
+      if (dataMatch) {
+        e.preventDefault();
+        e.stopPropagation();
+        void fetch(dataMatch[1])
+          .then((r) => r.blob())
+          .then((b) => handleDirectBlobInsert(b, 'pasted-chart.webp'));
+      }
+    };
+
+    const onDrop = (e: DragEvent) => {
+      const files = Array.from(e.dataTransfer?.files ?? []);
+      const imgFiles = files.filter((f) => f.type.startsWith('image/'));
+      if (imgFiles.length === 0) return;
+      e.preventDefault();
+      e.stopPropagation();
+      for (const file of imgFiles) {
+        void handleDirectBlobInsert(file, file.name || 'dropped-chart.webp');
+      }
+    };
+
+    const onImageAction = (ev: Event) => {
+      const custom = ev as CustomEvent<{
+        action: 'resize' | 'crop' | 'replace' | 'remove' | 'zoom';
+        imageId: string;
+        preset?: 'S' | 'M' | 'L';
+        src?: string;
+      }>;
+      const detail = custom.detail;
+      if (!detail) return;
+      if (detail.action === 'resize' && detail.preset) {
+        void updateInlineImagePreset(detail.imageId, detail.preset);
+      } else if (detail.action === 'remove') {
+        void removeInlineImage(detail.imageId);
+      } else if (detail.action === 'replace') {
+        setReplaceTargetImageId(detail.imageId);
+        fileInputRef.current?.click();
+      } else if (detail.action === 'crop') {
+        const url = imageDataUrls[detail.imageId];
+        if (url) {
+          setCropTask({
+            source: url,
+            filename: 'cropped-chart.webp',
+            targetImageId: detail.imageId,
+            targetPreset: detail.preset ?? 'M',
+          });
+        } else {
+          void loadImageUrl(detail.imageId).then((loaded) => {
+            if (loaded) {
+              setCropTask({
+                source: loaded,
+                filename: 'cropped-chart.webp',
+                targetImageId: detail.imageId,
+                targetPreset: detail.preset ?? 'M',
+              });
+            }
+          });
+        }
+      } else if (detail.action === 'zoom') {
+        const url = imageDataUrls[detail.imageId] || detail.src;
+        if (url) setZoomImageUrl(url);
+      }
+    };
+
+    host.addEventListener('paste', onPaste, true);
+    host.addEventListener('drop', onDrop, true);
+    host.addEventListener('cb-image-action', onImageAction);
+    return () => {
+      host.removeEventListener('paste', onPaste, true);
+      host.removeEventListener('drop', onDrop, true);
+      host.removeEventListener('cb-image-action', onImageAction);
+    };
+  }, [
+    addImage,
+    existingEntry,
+    imageDataUrls,
+    insertLockedImageEmbed,
+    loadImageUrl,
+    performSave,
+    removeInlineImage,
+    updateInlineImagePreset,
+  ]);
+
   const handleFilePicked = (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
     e.target.value = '';
@@ -389,9 +794,9 @@ export function RuledJournalEditor({ dateKey }: { dateKey: string }) {
     setCropTask({
       source: file,
       filename: file.name,
-      targetItem: replaceTargetItem ?? undefined,
+      targetImageId: replaceTargetImageId ?? undefined,
     });
-    setReplaceTargetItem(null);
+    setReplaceTargetImageId(null);
   };
 
   const handleCropConfirmed = async (result: CroppedImageResult) => {
@@ -399,13 +804,10 @@ export function RuledJournalEditor({ dateKey }: { dateKey: string }) {
     setCropTask(null);
     if (!task) return;
 
-    const ensuredEntry =
-      existingEntry ?? (await performSave(false));
+    const ensuredEntry = existingEntry ?? (await performSave(false));
 
-    if (task.targetItem) {
-      const existingImgRec = images.find(
-        (im) => im.id === task.targetItem?.imageId
-      );
+    if (task.targetImageId) {
+      const existingImgRec = images.find((im) => im.id === task.targetImageId);
       if (existingImgRec) {
         await replaceImageBytes(
           existingImgRec,
@@ -413,19 +815,18 @@ export function RuledJournalEditor({ dateKey }: { dateKey: string }) {
           result.width,
           result.height
         );
+      } else {
+        await addImage({
+          entryId: ensuredEntry.id,
+          blobOrDataUrl: result.blob,
+          width: result.width,
+          height: result.height,
+          filename: result.filename,
+        });
       }
-      const nextRatio = result.width / Math.max(1, result.height);
-      const nextItems = canvasImages.map((it) =>
-        it.id === task.targetItem!.id
-          ? {
-              ...it,
-              aspectRatio: nextRatio,
-              height: Math.round(it.width / Math.max(0.2, nextRatio)),
-            }
-          : it
-      );
-      setCanvasImages(nextItems);
-      await performSave(true, nextItems);
+      loadedEntrySignatureRef.current = '';
+      await loadImageUrl(task.targetImageId);
+      await performSave(true);
       return;
     }
 
@@ -437,32 +838,12 @@ export function RuledJournalEditor({ dateKey }: { dateKey: string }) {
       filename: result.filename,
     });
 
-    const ratio = result.width / Math.max(1, result.height);
-    const defaultW = Math.min(340, Math.max(200, Math.round(paperWidth * 0.45)));
-    const defaultH = Math.round(defaultW / Math.max(0.2, ratio));
-    const maxY = canvasImages.reduce(
-      (acc, i) => Math.max(acc, i.y + i.height + 16),
-      24
+    const updatedOps = insertLockedImageEmbed(
+      added.id,
+      added.storagePath,
+      'M'
     );
-    const maxZ = canvasImages.reduce((acc, i) => Math.max(acc, i.zIndex), 0);
-
-    const newCanvasItem: CanvasImageItem = {
-      id: added.id,
-      imageId: added.id,
-      storagePath: added.storagePath,
-      x: showMarginLine ? 64 : 24,
-      y: maxY,
-      width: defaultW,
-      height: defaultH,
-      lockAspectRatio: true,
-      aspectRatio: ratio,
-      zIndex: maxZ + 1,
-    };
-
-    const nextItems = [...canvasImages, newCanvasItem];
-    setCanvasImages(nextItems);
-    setSelectedCanvasId(newCanvasItem.id);
-    await performSave(true, nextItems);
+    await performSave(true, updatedOps);
   };
 
   const handleDeleteEntry = async () => {
@@ -479,16 +860,17 @@ export function RuledJournalEditor({ dateKey }: { dateKey: string }) {
     const resolved = await resolveConflict(existingEntry, choice);
     loadedEntrySignatureRef.current = '';
     setIsDirty(false);
-    const decoded = decodeNotebookDocument(resolved.contentJson);
+    const healed = healToInFlowDocument(resolved.contentJson);
     setTitle(resolved.title);
     setMood(resolved.mood);
     setSelectedTagIds(resolved.tagIds);
     setShowMarginLine(resolved.showMarginLine);
-    setCanvasImages(decoded.canvasImages);
+    setOpsState(healed.ops);
+    setPlainText(healed.plainText);
     if (quillRef.current) {
       suppressQuillChangeRef.current = true;
       quillRef.current.setContents(
-        decoded.ops as Parameters<QuillInstance['setContents']>[0],
+        healed.ops as Parameters<QuillInstance['setContents']>[0],
         'silent'
       );
       suppressQuillChangeRef.current = false;
@@ -777,7 +1159,7 @@ export function RuledJournalEditor({ dateKey }: { dateKey: string }) {
           <button
             type="button"
             onClick={() => {
-              setReplaceTargetItem(null);
+              setReplaceTargetImageId(null);
               fileInputRef.current?.click();
             }}
             className="inline-flex items-center gap-1.5 rounded-xl border border-[#D6BE9F] bg-[#F4E9D9] px-2.5 py-1.5 text-xs font-semibold text-[#704628] transition hover:bg-[#E2CAAB]"
@@ -1013,16 +1395,12 @@ export function RuledJournalEditor({ dateKey }: { dateKey: string }) {
             </div>
           </div>
 
-          {/* Synchronized 32px Ruled Writing Surface + Canvas Overlay */}
+          {/* Synchronized 32px Ruled Writing Surface (Strictly In-Flow Images) */}
           <div
-            onClick={() => setSelectedCanvasId(null)}
             style={
               {
                 paddingLeft: `${marginLeftOffset + 8}px`,
-                minHeight: `${Math.max(
-                  560,
-                  ...canvasImages.map((i) => Math.round(i.y + i.height + 72))
-                )}px`,
+                minHeight: '560px',
                 '--cb-ruled-color': paperTheme.ruled,
                 '--cb-editor-font-size': `${preferences.writingFontSize}px`,
                 '--cb-editor-font-family':
@@ -1034,41 +1412,31 @@ export function RuledJournalEditor({ dateKey }: { dateKey: string }) {
             className="cb-ruled-paper-surface relative"
           >
             <div ref={quillHostRef} className="cb-quill-host relative z-0" />
-
-            <CanvasImageLayer
-              items={canvasImages}
-              selectedItemId={selectedCanvasId}
-              containerWidth={paperWidth}
-              onSelectItem={setSelectedCanvasId}
-              onChangeItems={(next) => {
-                setCanvasImages(next);
-                markDirty();
-              }}
-              onCropItem={(item) => {
-                const url = imageDataUrls[item.imageId];
-                if (!url) return;
-                setCropTask({
-                  source: url,
-                  filename: 'cropped-chart.png',
-                  targetItem: item,
-                });
-              }}
-              onReplaceItem={(item) => {
-                setReplaceTargetItem(item);
-                fileInputRef.current?.click();
-              }}
-              onDeleteItem={(item) => {
-                setCanvasImages((prev) =>
-                  prev.filter((it) => it.id !== item.id)
-                );
-                const imgRec = images.find((im) => im.id === item.imageId);
-                if (imgRec) void deleteImage(imgRec);
-                markDirty();
-              }}
-            />
           </div>
         </article>
       </div>
+
+      {zoomImageUrl && (
+        <div
+          onClick={() => setZoomImageUrl(null)}
+          className="fixed inset-0 z-50 flex items-center justify-center bg-[#23140A]/90 p-4"
+        >
+          <button
+            type="button"
+            onClick={() => setZoomImageUrl(null)}
+            className="fixed right-4 top-4 rounded-full bg-[#FFF9F0] p-2 text-[#432815] shadow-md hover:bg-[#F4E9D9]"
+            aria-label="Close zoom preview"
+          >
+            <X className="h-5 w-5" />
+          </button>
+          {/* eslint-disable-next-line @next/next/no-img-element */}
+          <img
+            src={zoomImageUrl}
+            alt="Full chart preview"
+            className="max-h-[90vh] max-w-[94vw] rounded-xl object-contain shadow-2xl"
+          />
+        </div>
+      )}
 
       {cropTask && (
         <FreeformImageCropperModal

@@ -221,16 +221,99 @@ body {
 }
 
 .cb-quill-host .ql-editor img {
+  position: static !important;
+  float: none !important;
+  transform: none !important;
   display: block;
   max-width: 100%;
   height: auto;
-  max-height: 520px;
+  max-height: 560px;
   object-fit: contain;
-  margin: 10px 0;
+  margin: 0;
   border-radius: 10px;
+}
+
+.cb-inline-image-block {
+  position: static !important;
+  float: none !important;
+  display: block;
+  max-width: 100%;
+  margin: 12px 0;
+  user-select: none;
+}
+
+.cb-inline-image-frame {
+  display: inline-block;
+  max-width: 100%;
+  border-radius: 12px;
   border: 1px solid #D6BE9F;
   background: #FFF9F0;
-  box-shadow: 0 4px 12px rgba(112, 70, 40, 0.1);
+  padding: 6px;
+  box-shadow: 0 4px 12px rgba(112, 70, 40, 0.09);
+  transition: border-color 150ms ease, box-shadow 150ms ease;
+}
+
+.cb-inline-image-block:hover .cb-inline-image-frame,
+.cb-inline-image-block:focus-within .cb-inline-image-frame {
+  border-color: #704628;
+  box-shadow: 0 6px 16px rgba(112, 70, 40, 0.14);
+}
+
+.cb-inline-image-frame img {
+  display: block;
+  width: 100%;
+  max-width: 100%;
+  height: auto;
+  max-height: 540px;
+  object-fit: contain;
+  border-radius: 8px;
+  cursor: zoom-in;
+}
+
+.cb-inline-image-toolbar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  margin-top: 6px;
+  padding: 4px 6px;
+  border-radius: 8px;
+  background: #F4E9D9;
+  border: 1px solid #E1CCB0;
+  font-family: "PlusJakartaSans", system-ui, sans-serif;
+}
+
+.cb-img-preset-btn,
+.cb-img-action-btn {
+  border: 1px solid #D6BE9F;
+  background: #FFF9F0;
+  color: #68472E;
+  font-size: 11px;
+  font-weight: 600;
+  line-height: 1.2;
+  padding: 3px 8px;
+  border-radius: 6px;
+  cursor: pointer;
+}
+
+.cb-img-preset-btn:hover,
+.cb-img-action-btn:hover {
+  background: #E8D5BC;
+}
+
+.cb-img-preset-btn[data-active="true"] {
+  background: #704628;
+  border-color: #704628;
+  color: #FFF9F0;
+}
+
+.cb-img-action-btn[data-danger="true"] {
+  color: #A64B3A;
+}
+
+.cb-img-action-btn[data-danger="true"]:hover {
+  background: rgba(166, 75, 58, 0.12);
 }
 
 /* Custom subtle scrollbars */

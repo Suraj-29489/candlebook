@@ -3,6 +3,7 @@ import 'dart:convert';
 import 'package:connectivity_plus/connectivity_plus.dart';
 import 'package:flutter/foundation.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
+import 'package:http/http.dart' as http;
 import 'package:supabase_flutter/supabase_flutter.dart';
 import 'package:candlebook/backend/google_drive/google_drive_auth_client.dart';
 import 'package:candlebook/backend/google_drive/google_drive_models.dart';
@@ -12,7 +13,9 @@ import 'package:candlebook/backend/local/local_journal_store.dart';
 import 'package:candlebook/backend/repositories/journal_repository.dart';
 import 'package:candlebook/backend/supabase/supabase_service.dart';
 import 'package:candlebook/core/config/app_config.dart';
+import 'package:candlebook/core/utilities/android_background_bridge.dart';
 import 'package:candlebook/core/utilities/date_utils.dart';
+import 'package:candlebook/core/utilities/network_status_service.dart';
 import 'package:candlebook/shared/models/app_preferences_model.dart';
 import 'package:candlebook/shared/models/journal_entry_model.dart';
 import 'package:candlebook/shared/models/journal_image_model.dart';
@@ -74,12 +77,161 @@ final passwordRecoveryPendingProvider =
   PasswordRecoveryNotifier.new,
 );
 
+class CachedAvatarBytesNotifier extends Notifier<Uint8List?> {
+  @override
+  Uint8List? build() => null;
+
+  void setBytes(Uint8List? bytes) {
+    state = bytes;
+  }
+}
+
+final cachedAvatarBytesProvider =
+    NotifierProvider<CachedAvatarBytesNotifier, Uint8List?>(
+  CachedAvatarBytesNotifier.new,
+);
+
+/// Real-time verified internet status (uses native Android NetworkMonitor +
+/// NetworkCapabilities + generate_204 reachability check).
+class OnlineStatusNotifier extends Notifier<bool> {
+  StreamSubscription<bool>? _sub;
+  bool _previous = true;
+
+  @override
+  bool build() {
+    _sub?.cancel();
+    _sub = NetworkStatusService.instance.watchOnlineStatus().listen((online) {
+      final transitionedOnline = !_previous && online;
+      _previous = online;
+      if (state != online) state = online;
+      if (transitionedOnline) {
+        unawaited(_onBecameOnline());
+      }
+    });
+    ref.onDispose(() => _sub?.cancel());
+    Future.microtask(refresh);
+    return true;
+  }
+
+  Future<bool> refresh() async {
+    final online = await NetworkStatusService.instance.checkOnline();
+    final transitioned = !_previous && online;
+    _previous = online;
+    if (state != online) state = online;
+    if (transitioned) {
+      unawaited(_onBecameOnline());
+    }
+    return online;
+  }
+
+  Future<void> _onBecameOnline() async {
+    await ref.read(googleDriveBackupProvider.notifier).flushPendingQueue();
+    final user = ref.read(activeUserProvider);
+    if (!user.isLocalOnly) {
+      unawaited(
+        ref.read(syncControllerProvider.notifier).syncNow(interactive: false),
+      );
+    }
+  }
+}
+
+final onlineStatusProvider = NotifierProvider<OnlineStatusNotifier, bool>(
+  OnlineStatusNotifier.new,
+);
+
+/// Background sync & daily IST notification toggles persisted in LocalAppPreferences
+/// and synchronized to Android native WorkManager/AlarmManager SharedPreferences.
+class BackgroundSettingsState {
+  const BackgroundSettingsState({
+    this.notificationsEnabled = true,
+    this.backgroundSyncEnabled = true,
+  });
+
+  final bool notificationsEnabled;
+  final bool backgroundSyncEnabled;
+
+  BackgroundSettingsState copyWith({
+    bool? notificationsEnabled,
+    bool? backgroundSyncEnabled,
+  }) =>
+      BackgroundSettingsState(
+        notificationsEnabled: notificationsEnabled ?? this.notificationsEnabled,
+        backgroundSyncEnabled:
+            backgroundSyncEnabled ?? this.backgroundSyncEnabled,
+      );
+}
+
+class BackgroundSettingsNotifier extends Notifier<BackgroundSettingsState> {
+  static const _prefNotif = 'ist_notifications_enabled';
+  static const _prefBgSync = 'android_background_sync_enabled';
+  bool _hydrated = false;
+
+  @override
+  BackgroundSettingsState build() {
+    if (!_hydrated) {
+      _hydrated = true;
+      Future.microtask(_load);
+    }
+    return const BackgroundSettingsState();
+  }
+
+  Future<void> _load() async {
+    final repo = ref.read(journalRepositoryProvider);
+    final notifRaw = await repo.getPreference(_prefNotif);
+    final bgRaw = await repo.getPreference(_prefBgSync);
+    final userId = ref.read(activeUserProvider).id;
+    final next = BackgroundSettingsState(
+      notificationsEnabled: notifRaw != 'false',
+      backgroundSyncEnabled: bgRaw != 'false',
+    );
+    state = next;
+    await AndroidBackgroundBridge.instance.configure(
+      userId: userId,
+      notificationsEnabled: next.notificationsEnabled,
+      backgroundSyncEnabled: next.backgroundSyncEnabled,
+    );
+  }
+
+  Future<void> setNotificationsEnabled(bool enabled) async {
+    if (enabled) {
+      await AndroidBackgroundBridge.instance.requestNotificationPermission();
+    }
+    state = state.copyWith(notificationsEnabled: enabled);
+    await ref
+        .read(journalRepositoryProvider)
+        .setPreference(_prefNotif, enabled ? 'true' : 'false');
+    await AndroidBackgroundBridge.instance.configure(
+      userId: ref.read(activeUserProvider).id,
+      notificationsEnabled: enabled,
+      backgroundSyncEnabled: state.backgroundSyncEnabled,
+    );
+  }
+
+  Future<void> setBackgroundSyncEnabled(bool enabled) async {
+    state = state.copyWith(backgroundSyncEnabled: enabled);
+    await ref
+        .read(journalRepositoryProvider)
+        .setPreference(_prefBgSync, enabled ? 'true' : 'false');
+    await AndroidBackgroundBridge.instance.configure(
+      userId: ref.read(activeUserProvider).id,
+      notificationsEnabled: state.notificationsEnabled,
+      backgroundSyncEnabled: enabled,
+    );
+  }
+}
+
+final backgroundSettingsProvider =
+    NotifierProvider<BackgroundSettingsNotifier, BackgroundSettingsState>(
+  BackgroundSettingsNotifier.new,
+);
+
 /// Authentication & Active User Profile state (Google Sign-In + Supabase).
 class AuthNotifier extends Notifier<UserProfile> {
   static const _prefGoogleId = 'google_auth_user_id';
   static const _prefGoogleEmail = 'google_auth_email';
   static const _prefGoogleName = 'google_auth_name';
   static const _prefGoogleAvatar = 'google_auth_avatar';
+  static const _prefGoogleAvatarB64 = 'google_auth_avatar_b64';
 
   StreamSubscription<AuthState>? _sub;
   bool _restoringLocalGoogle = false;
@@ -136,18 +288,31 @@ class AuthNotifier extends Notifier<UserProfile> {
         (await repo.getPreference(_prefGoogleEmail))?.trim() ?? '';
     final savedName = (await repo.getPreference(_prefGoogleName))?.trim() ?? '';
     final savedAvatar = await repo.getPreference(_prefGoogleAvatar);
+    final savedAvatarB64 = await repo.getPreference(_prefGoogleAvatarB64);
+    if (savedAvatarB64 != null && savedAvatarB64.isNotEmpty) {
+      try {
+        ref
+            .read(cachedAvatarBytesProvider.notifier)
+            .setBytes(base64Decode(savedAvatarB64));
+      } catch (_) {}
+    }
 
     if (savedId.isNotEmpty && savedEmail.isNotEmpty) {
+      final restoredUrl = (savedAvatar != null && savedAvatar.trim().isNotEmpty)
+          ? savedAvatar.trim()
+          : null;
       state = UserProfile(
         id: savedId,
         displayName:
             savedName.isNotEmpty ? savedName : savedEmail.split('@').first,
         email: savedEmail,
-        avatarUrl: (savedAvatar != null && savedAvatar.isNotEmpty)
-            ? savedAvatar
-            : null,
+        avatarUrl: restoredUrl,
         isLocalOnly: false,
       );
+      if (restoredUrl != null &&
+          (savedAvatarB64 == null || savedAvatarB64.isEmpty)) {
+        unawaited(_cacheAvatarBytesFromUrl(restoredUrl));
+      }
 
       // Refresh lightweight Google Sign-In state silently only for signed-in users
       // so guests never get an unexpected One-Tap sheet on cold launch.
@@ -169,21 +334,61 @@ class AuthNotifier extends Notifier<UserProfile> {
     }
   }
 
+  Future<void> _cacheAvatarBytesFromUrl(String? url) async {
+    final clean = url?.trim();
+    if (clean == null || clean.isEmpty) return;
+    try {
+      final res = await http.get(
+        Uri.parse(clean),
+        headers: const {'Accept': 'image/*'},
+      ).timeout(const Duration(seconds: 8));
+      if (res.statusCode == 200 && res.bodyBytes.isNotEmpty) {
+        ref.read(cachedAvatarBytesProvider.notifier).setBytes(res.bodyBytes);
+        await ref
+            .read(journalRepositoryProvider)
+            .setPreference(_prefGoogleAvatarB64, base64Encode(res.bodyBytes));
+      }
+    } catch (_) {}
+  }
+
+  Future<void> updateAvatarIfMissing(String? avatarUrl) async {
+    final clean = avatarUrl?.trim();
+    if (clean == null || clean.isEmpty) return;
+    if (state.avatarUrl == null || state.avatarUrl!.isEmpty) {
+      state = state.copyWith(avatarUrl: clean);
+    }
+    final repo = ref.read(journalRepositoryProvider);
+    final existing = (await repo.getPreference(_prefGoogleAvatar))?.trim();
+    if (existing == null || existing.isEmpty) {
+      await repo.setPreference(_prefGoogleAvatar, clean);
+    }
+    unawaited(_cacheAvatarBytesFromUrl(clean));
+  }
+
   Future<UserProfile> _adoptGoogleAccount(GoogleAuthAccountResult account) async {
     final repo = ref.read(journalRepositoryProvider);
     final userId = 'google:${account.googleId}';
     await repo.migrateGuestDataToUser(userId);
+    final savedAvatar = (await repo.getPreference(_prefGoogleAvatar))?.trim();
+    final incomingAvatar = account.avatarUrl?.trim();
+    final effectiveAvatar = (incomingAvatar != null && incomingAvatar.isNotEmpty)
+        ? incomingAvatar
+        : ((savedAvatar != null && savedAvatar.isNotEmpty) ? savedAvatar : null);
+
     // Persist ONLY non-sensitive profile metadata; never store OAuth tokens.
     await repo.setPreference(_prefGoogleId, userId);
     await repo.setPreference(_prefGoogleEmail, account.email);
     await repo.setPreference(_prefGoogleName, account.displayName);
-    await repo.setPreference(_prefGoogleAvatar, account.avatarUrl ?? '');
+    if (effectiveAvatar != null && effectiveAvatar.isNotEmpty) {
+      await repo.setPreference(_prefGoogleAvatar, effectiveAvatar);
+      unawaited(_cacheAvatarBytesFromUrl(effectiveAvatar));
+    }
 
     return UserProfile(
       id: userId,
       displayName: account.displayName,
       email: account.email,
-      avatarUrl: account.avatarUrl,
+      avatarUrl: effectiveAvatar,
       isLocalOnly: false,
     );
   }
@@ -234,11 +439,23 @@ class AuthNotifier extends Notifier<UserProfile> {
             idToken: account.idToken!,
             accessToken: account.accessToken,
           );
+          final resolvedProfile = (profile.avatarUrl == null ||
+                      profile.avatarUrl!.isEmpty) &&
+                  account.avatarUrl != null &&
+                  account.avatarUrl!.isNotEmpty
+              ? profile.copyWith(avatarUrl: account.avatarUrl)
+              : profile;
+          if (resolvedProfile.avatarUrl != null &&
+              resolvedProfile.avatarUrl!.isNotEmpty) {
+            unawaited(_cacheAvatarBytesFromUrl(resolvedProfile.avatarUrl));
+          }
           await ref
               .read(journalRepositoryProvider)
-              .migrateGuestDataToUser(profile.id);
-          state = profile;
-          unawaited(ref.read(journalRepositoryProvider).syncAll(profile.id));
+              .migrateGuestDataToUser(resolvedProfile.id);
+          state = resolvedProfile;
+          unawaited(
+            ref.read(journalRepositoryProvider).syncAll(resolvedProfile.id),
+          );
           return true;
         }
         return await supa.signInWithGoogle();
@@ -293,6 +510,8 @@ class AuthNotifier extends Notifier<UserProfile> {
     await repo.setPreference(_prefGoogleEmail, '');
     await repo.setPreference(_prefGoogleName, '');
     await repo.setPreference(_prefGoogleAvatar, '');
+    await repo.setPreference(_prefGoogleAvatarB64, '');
+    ref.read(cachedAvatarBytesProvider.notifier).setBytes(null);
     ref.read(passwordRecoveryPendingProvider.notifier).setPending(false);
     state = UserProfile.guest;
   }
@@ -412,7 +631,7 @@ final journalImagesProvider = StreamProvider<List<JournalImageRecord>>((ref) {
 /// Selected date across calendar & dashboard views.
 class SelectedDateNotifier extends Notifier<DateTime> {
   @override
-  DateTime build() => JournalDateUtils.dateOnly(DateTime.now());
+  DateTime build() => JournalDateUtils.todayIst();
 
   void selectDate(DateTime date) {
     state = JournalDateUtils.dateOnly(date);
@@ -427,7 +646,7 @@ final selectedDateProvider = NotifierProvider<SelectedDateNotifier, DateTime>(
 class FocusedMonthNotifier extends Notifier<DateTime> {
   @override
   DateTime build() {
-    final now = DateTime.now();
+    final now = JournalDateUtils.todayIst();
     return DateTime(now.year, now.month, 1);
   }
 
@@ -499,6 +718,17 @@ class SyncController extends Notifier<SyncStatusState> {
       do {
         _resyncQueued = false;
         final user = ref.read(activeUserProvider);
+        final isOnline = await ref.read(onlineStatusProvider.notifier).refresh();
+        if (!isOnline && !runInteractive) {
+          summary = const SyncSummary(
+            pushedEntries: 0,
+            pulledEntries: 0,
+            uploadedImages: 0,
+            conflictsFound: 0,
+            errorMessage: 'Offline — saved locally until connection returns',
+          );
+          break;
+        }
         state = SyncStatusState(
           isSyncing: true,
           lastSyncedAt: state.lastSyncedAt,
@@ -565,7 +795,8 @@ class SyncController extends Notifier<SyncStatusState> {
         await ref.read(googleDriveBackupProvider.notifier).reloadMetadata();
         state = SyncStatusState(
           isSyncing: _resyncQueued,
-          lastSyncedAt: summary.hasErrors ? state.lastSyncedAt : DateTime.now(),
+          lastSyncedAt:
+              summary.hasErrors ? state.lastSyncedAt : DateTime.now().toUtc(),
           lastSummary: summary,
         );
 
@@ -670,24 +901,25 @@ class GoogleDriveBackupNotifier extends Notifier<GoogleDriveBackupState> {
   static const _prefPendingQueue = 'gdrive_pending_queue';
 
   bool _hydrated = false;
+  Future<void>? _hydrationFuture;
 
   @override
   GoogleDriveBackupState build() {
     final repo = ref.watch(journalRepositoryProvider);
     repo.onEntrySaved = _handleAutoBackupAfterSave;
-    repo.onConnectivityRestored = _flushPendingQueue;
+    repo.onConnectivityRestored = flushPendingQueue;
     ref.onDispose(() {
       if (repo.onEntrySaved == _handleAutoBackupAfterSave) {
         repo.onEntrySaved = null;
       }
-      if (repo.onConnectivityRestored == _flushPendingQueue) {
+      if (repo.onConnectivityRestored == flushPendingQueue) {
         repo.onConnectivityRestored = null;
       }
     });
 
     if (!_hydrated) {
       _hydrated = true;
-      Future.microtask(reloadMetadata);
+      _hydrationFuture = reloadMetadata();
     }
 
     return const GoogleDriveBackupState();
@@ -773,8 +1005,15 @@ class GoogleDriveBackupNotifier extends Notifier<GoogleDriveBackupState> {
     }
   }
 
+  Future<void> flushPendingQueue() => _flushPendingQueue();
+
   Future<void> _flushPendingQueue() async {
+    await (_hydrationFuture ?? Future<void>.value());
     if (!state.isConnected || !state.autoBackupOnSave || state.isBackingUp) {
+      return;
+    }
+    final isOnline = await ref.read(onlineStatusProvider.notifier).refresh();
+    if (!isOnline) {
       return;
     }
     final queue = await _loadPendingQueue();
@@ -836,7 +1075,7 @@ class GoogleDriveBackupNotifier extends Notifier<GoogleDriveBackupState> {
       );
       await _appendHistory(
         BackupHistoryItem(
-          timestamp: DateTime.now(),
+          timestamp: DateTime.now().toUtc(),
           kind: 'auto',
           summary: msg,
         ),
@@ -859,7 +1098,19 @@ class GoogleDriveBackupNotifier extends Notifier<GoogleDriveBackupState> {
   }
 
   Future<void> _handleAutoBackupAfterSave(JournalEntry savedEntry) async {
+    await (_hydrationFuture ?? reloadMetadata());
     if (!state.isConnected || !state.autoBackupOnSave) {
+      return;
+    }
+    final isOnline = await ref.read(onlineStatusProvider.notifier).refresh();
+    if (!isOnline) {
+      await _enqueuePendingEntry(savedEntry.id);
+      state = state.copyWith(
+        lastStatusMessage:
+            'Offline — ${savedEntry.entryDateKey} saved locally & queued for auto-sync.',
+        lastError: null,
+      );
+      unawaited(AndroidBackgroundBridge.instance.triggerImmediateSync());
       return;
     }
     if (state.isBackingUp) {
@@ -895,7 +1146,7 @@ class GoogleDriveBackupNotifier extends Notifier<GoogleDriveBackupState> {
         );
       }
       final msg =
-          'Auto-backed up ${savedEntry.entryDateKey} to Candlebook (${summary.uploadedImages} image(s))';
+          'Synced ${savedEntry.entryDateKey} to Google Drive (${summary.uploadedImages} image(s))';
       await repo.setSyncablePreference(
         _prefLastBackupAt,
         summary.completedAt.toIso8601String(),
@@ -914,7 +1165,7 @@ class GoogleDriveBackupNotifier extends Notifier<GoogleDriveBackupState> {
       );
       await _appendHistory(
         BackupHistoryItem(
-          timestamp: DateTime.now(),
+          timestamp: DateTime.now().toUtc(),
           kind: 'auto',
           summary: msg,
         ),
@@ -924,9 +1175,8 @@ class GoogleDriveBackupNotifier extends Notifier<GoogleDriveBackupState> {
         unawaited(_flushPendingQueue());
       }
     } on GoogleDriveException catch (e) {
-      if (e.kind == GoogleDriveErrorKind.network) {
-        await _enqueuePendingEntry(savedEntry.id);
-      }
+      await _enqueuePendingEntry(savedEntry.id);
+      unawaited(AndroidBackgroundBridge.instance.triggerImmediateSync());
       state = state.copyWith(
         isBackingUp: false,
         lastError: e.kind == GoogleDriveErrorKind.network
@@ -935,6 +1185,7 @@ class GoogleDriveBackupNotifier extends Notifier<GoogleDriveBackupState> {
       );
     } catch (e) {
       await _enqueuePendingEntry(savedEntry.id);
+      unawaited(AndroidBackgroundBridge.instance.triggerImmediateSync());
       state = state.copyWith(
         isBackingUp: false,
         lastError: e.toString(),
@@ -949,6 +1200,13 @@ class GoogleDriveBackupNotifier extends Notifier<GoogleDriveBackupState> {
       final repo = ref.read(journalRepositoryProvider);
       final userId = ref.read(activeUserProvider).id;
       final info = await drive.connect();
+      if (info.avatarUrl != null && info.avatarUrl!.isNotEmpty) {
+        unawaited(
+          ref
+              .read(activeUserProvider.notifier)
+              .updateAvatarIfMissing(info.avatarUrl),
+        );
+      }
       await repo.setSyncablePreference(
         _prefEmail,
         info.email,
@@ -1091,7 +1349,7 @@ class GoogleDriveBackupNotifier extends Notifier<GoogleDriveBackupState> {
       );
       await _appendHistory(
         BackupHistoryItem(
-          timestamp: DateTime.now(),
+          timestamp: DateTime.now().toUtc(),
           kind: 'error',
           summary: 'Backup failed: $e',
           isError: true,
@@ -1133,7 +1391,7 @@ class GoogleDriveBackupNotifier extends Notifier<GoogleDriveBackupState> {
       );
       await _appendHistory(
         BackupHistoryItem(
-          timestamp: DateTime.now(),
+          timestamp: DateTime.now().toUtc(),
           kind: 'restore',
           summary: msg,
         ),
@@ -1165,7 +1423,7 @@ class GoogleDriveBackupNotifier extends Notifier<GoogleDriveBackupState> {
     return drive.importExportArchive(
       repo: repo,
       userId: user.id,
-      jsonText: utf8.decode(bytes),
+      jsonBytes: bytes,
       strategy: strategy,
     );
   }

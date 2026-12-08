@@ -233,6 +233,10 @@ export async function getAllTagsIncludingPendingDelete(userId: string): Promise<
   return all.filter((t) => t.userId === userId);
 }
 
+export async function getTagById(tagId: string): Promise<JournalTag | null> {
+  return (await idbGet<JournalTag>(STORES.tags, tagId)) ?? null;
+}
+
 export async function upsertTag(tag: JournalTag): Promise<JournalTag> {
   await idbPut(STORES.tags, tag, tag.id);
   return tag;
@@ -250,6 +254,10 @@ export async function deleteTagLocal(tagId: string, isOfflineOnly: boolean): Pro
     syncStatus: 'pendingDelete',
     updatedAt: new Date().toISOString(),
   });
+}
+
+export async function softDeleteTag(tagId: string, isOfflineOnly: boolean): Promise<void> {
+  await deleteTagLocal(tagId, isOfflineOnly);
 }
 
 export async function hardDeleteTagLocal(tagId: string): Promise<void> {

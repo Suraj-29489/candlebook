@@ -21,3 +21,11 @@
 
 # Keep Kotlin metadata & Reflection-based JSON/Auth classes
 -keepattributes *Annotation*,Signature,InnerClasses,EnclosingMethod
+
+# Candlebook native background sync, alarms & notification components
+-keep class com.candlebook.candlebook.** { *; }
+-keep class androidx.work.** { *; }
+-keep class * extends androidx.work.Worker { *; }
+-keep class * extends androidx.work.CoroutineWorker { *; }
+-keep class * extends android.content.BroadcastReceiver { *; }
+-dontwarn androidx.work.**

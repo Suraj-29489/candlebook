@@ -1,9 +1,19 @@
 import * as localStore from '@/lib/localStore';
+import { toIstDateKey, toIstIsoString } from '@/lib/dateUtils';
+import {
+  parseDriveTxtEntry,
+  serializeEntryToDriveTxt,
+} from '@/lib/driveTxtCodec';
+import {
+  convertImageToWebp,
+  isWebpBytes,
+} from '@/lib/imageUtils';
 import {
   decodeNotebookDocument,
-  encodeNotebookDocument,
   extractInlineImagesFromOps,
+  healToInFlowDocument,
 } from '@/lib/notebookCodec';
+import { computeContentHash, evaluateSyncMerge } from '@/lib/syncConflict';
 import {
   AppPreferencesState,
   JournalEntry,
@@ -16,10 +26,14 @@ const DRIVE_API = 'https://www.googleapis.com/drive/v3';
 const DRIVE_UPLOAD_API = 'https://www.googleapis.com/upload/drive/v3';
 export const DRIVE_FILE_SCOPE = 'https://www.googleapis.com/auth/drive.file';
 const ROOT_FOLDER_NAME = 'Candlebook';
+const ENTRIES_FOLDER_NAME = 'entries';
 const IMAGES_FOLDER_NAME = 'images';
+const ENTRY_TXT_FILENAME = 'entry.txt';
+const INDEX_V2_FILENAME = 'candlebook-index.v2.json';
 const MANIFEST_FILENAME = 'candlebook-manifest.v1.json';
 const SETTINGS_FILENAME = 'candlebook-settings.v1.json';
 const SESSION_TOKEN_KEY = 'candlebook_gdrive_session_v1';
+const LOCAL_INDEX_KEY_PREFIX = 'candlebook_drive_index_v2_';
 
 export type DriveRestoreConflictMode =
   | 'skipExisting'
@@ -54,6 +68,34 @@ interface DriveFileItem {
   id: string;
   name: string;
   mimeType?: string;
+  modifiedTime?: string;
+}
+
+export interface DriveIndexImageEntry {
+  id: string;
+  fileId: string;
+  name: string;
+  modifiedTime?: string;
+}
+
+export interface DriveIndexDateEntry {
+  txtFileId?: string;
+  modifiedTime?: string;
+  contentHash?: string;
+  migratedFromLegacy?: boolean;
+  images?: Record<string, DriveIndexImageEntry>;
+}
+
+export interface DriveIndexV2Payload {
+  formatVersion: number;
+  app: string;
+  lastSyncAtUtc: string;
+  lastSyncAtIst: string;
+  entries: Record<string, DriveIndexDateEntry>;
+  tags?: JournalTag[];
+  deletedEntryIds?: string[];
+  deletedTagIds?: string[];
+  deletedImageIds?: string[];
 }
 
 interface GisTokenResponse {
@@ -334,12 +376,91 @@ function escapeQueryValue(val: string): string {
   return val.replace(/\\/g, '\\\\').replace(/'/g, "\\'");
 }
 
+const cachedFolderIds = new Map<string, string>();
+const cachedFilesByParent = new Map<string, DriveFileItem>();
+
+export function clearDriveStructureCache(): void {
+  cachedFolderIds.clear();
+  cachedFilesByParent.clear();
+}
+
+export function loadLocalDriveIndex(userId: string): DriveIndexV2Payload {
+  const empty: DriveIndexV2Payload = {
+    formatVersion: 2,
+    app: 'candlebook',
+    lastSyncAtUtc: '',
+    lastSyncAtIst: '',
+    entries: {},
+  };
+  if (typeof window === 'undefined') return empty;
+  try {
+    const raw = window.localStorage.getItem(`${LOCAL_INDEX_KEY_PREFIX}${userId}`);
+    if (!raw) return empty;
+    const parsed = JSON.parse(raw) as Partial<DriveIndexV2Payload>;
+    if (!parsed || typeof parsed !== 'object') return empty;
+    return {
+      formatVersion: 2,
+      app: 'candlebook',
+      lastSyncAtUtc: parsed.lastSyncAtUtc ?? '',
+      lastSyncAtIst: parsed.lastSyncAtIst ?? '',
+      entries: parsed.entries ?? {},
+      tags: parsed.tags,
+      deletedEntryIds: parsed.deletedEntryIds,
+      deletedTagIds: parsed.deletedTagIds,
+      deletedImageIds: parsed.deletedImageIds,
+    };
+  } catch {
+    return empty;
+  }
+}
+
+export function saveLocalDriveIndex(
+  userId: string,
+  index: DriveIndexV2Payload
+): void {
+  if (typeof window === 'undefined') return;
+  try {
+    window.localStorage.setItem(
+      `${LOCAL_INDEX_KEY_PREFIX}${userId}`,
+      JSON.stringify(index)
+    );
+  } catch {
+    // ignore storage quota
+  }
+}
+
+export async function runBounded<T, R>(
+  items: T[],
+  concurrency: number,
+  task: (item: T) => Promise<R>
+): Promise<R[]> {
+  if (items.length === 0) return [];
+  const results = new Array<R>(items.length);
+  let idx = 0;
+
+  const worker = async () => {
+    while (true) {
+      const i = idx++;
+      if (i >= items.length) return;
+      results[i] = await task(items[i]);
+    }
+  };
+
+  const count = Math.min(Math.max(1, concurrency), items.length);
+  await Promise.all(Array.from({ length: count }, () => worker()));
+  return results;
+}
+
 async function findItemByName(
   accessToken: string,
   name: string,
   parentId?: string,
   mimeType?: string
 ): Promise<DriveFileItem | null> {
+  const cacheKey = `${parentId ?? 'root'}/${name}`;
+  const cached = cachedFilesByParent.get(cacheKey);
+  if (cached) return cached;
+
   const clauses = [
     `name = '${escapeQueryValue(name)}'`,
     'trashed = false',
@@ -350,10 +471,12 @@ async function findItemByName(
   const q = encodeURIComponent(clauses.join(' and '));
   const res = await driveFetch(
     accessToken,
-    `${DRIVE_API}/files?q=${q}&fields=files(id,name,mimeType)&spaces=drive`
+    `${DRIVE_API}/files?q=${q}&fields=files(id,name,mimeType,modifiedTime)&spaces=drive&pageSize=1`
   );
   const data = (await res.json()) as { files?: DriveFileItem[] };
-  return data.files && data.files.length > 0 ? data.files[0] : null;
+  const match = data.files && data.files.length > 0 ? data.files[0] : null;
+  if (match) cachedFilesByParent.set(cacheKey, match);
+  return match;
 }
 
 async function ensureFolder(
@@ -361,13 +484,20 @@ async function ensureFolder(
   name: string,
   parentId?: string
 ): Promise<string> {
+  const cacheKey = `${parentId ?? 'root'}/${name}`;
+  const cachedId = cachedFolderIds.get(cacheKey);
+  if (cachedId) return cachedId;
+
   const existing = await findItemByName(
     accessToken,
     name,
     parentId,
     'application/vnd.google-apps.folder'
   );
-  if (existing) return existing.id;
+  if (existing) {
+    cachedFolderIds.set(cacheKey, existing.id);
+    return existing.id;
+  }
 
   const res = await driveFetch(accessToken, `${DRIVE_API}/files?fields=id`, {
     method: 'POST',
@@ -379,6 +509,12 @@ async function ensureFolder(
     }),
   });
   const created = (await res.json()) as { id: string };
+  cachedFolderIds.set(cacheKey, created.id);
+  cachedFilesByParent.set(cacheKey, {
+    id: created.id,
+    name,
+    mimeType: 'application/vnd.google-apps.folder',
+  });
   return created.id;
 }
 
@@ -396,7 +532,7 @@ async function listFolderChildren(
   do {
     const res = await driveFetch(
       accessToken,
-      `${DRIVE_API}/files?q=${q}&fields=nextPageToken,files(id,name,mimeType)&pageSize=200${pageToken ? `&pageToken=${pageToken}` : ''}`
+      `${DRIVE_API}/files?q=${q}&fields=nextPageToken,files(id,name,mimeType,modifiedTime)&pageSize=200${pageToken ? `&pageToken=${pageToken}` : ''}`
     );
     const data = (await res.json()) as {
       nextPageToken?: string;
@@ -425,41 +561,62 @@ async function upsertMultipartFile(
     parentId: string;
     mimeType: string;
     body: Blob | string;
+    knownFileId?: string;
   }
-): Promise<string> {
-  const existing = await findItemByName(accessToken, opts.name, opts.parentId);
-  const boundary = `candlebook_${Math.random().toString(36).slice(2)}`;
+): Promise<DriveFileItem> {
+  const cacheKey = `${opts.parentId}/${opts.name}`;
+  const existingId =
+    opts.knownFileId ??
+    (await findItemByName(accessToken, opts.name, opts.parentId))?.id;
 
-  const metadata = existing
-    ? { name: opts.name, mimeType: opts.mimeType }
-    : { name: opts.name, mimeType: opts.mimeType, parents: [opts.parentId] };
+  const upload = async (patchId?: string): Promise<DriveFileItem> => {
+    const boundary = `candlebook_${Math.random().toString(36).slice(2)}`;
+    const metadata = patchId
+      ? { name: opts.name, mimeType: opts.mimeType }
+      : { name: opts.name, mimeType: opts.mimeType, parents: [opts.parentId] };
 
-  const contentBlob =
-    typeof opts.body === 'string'
-      ? new Blob([opts.body], { type: opts.mimeType })
-      : opts.body;
+    const contentBlob =
+      typeof opts.body === 'string'
+        ? new Blob([opts.body], { type: opts.mimeType })
+        : opts.body;
 
-  const payload = new Blob([
-    `--${boundary}\r\nContent-Type: application/json; charset=UTF-8\r\n\r\n`,
-    JSON.stringify(metadata),
-    `\r\n--${boundary}\r\nContent-Type: ${opts.mimeType}\r\n\r\n`,
-    contentBlob,
-    `\r\n--${boundary}--`,
-  ]);
+    const payload = new Blob([
+      `--${boundary}\r\nContent-Type: application/json; charset=UTF-8\r\n\r\n`,
+      JSON.stringify(metadata),
+      `\r\n--${boundary}\r\nContent-Type: ${opts.mimeType}\r\n\r\n`,
+      contentBlob,
+      `\r\n--${boundary}--`,
+    ]);
 
-  const url = existing
-    ? `${DRIVE_UPLOAD_API}/files/${existing.id}?uploadType=multipart&fields=id`
-    : `${DRIVE_UPLOAD_API}/files?uploadType=multipart&fields=id`;
+    const url = patchId
+      ? `${DRIVE_UPLOAD_API}/files/${patchId}?uploadType=multipart&fields=id,name,mimeType,modifiedTime`
+      : `${DRIVE_UPLOAD_API}/files?uploadType=multipart&fields=id,name,mimeType,modifiedTime`;
 
-  const res = await driveFetch(accessToken, url, {
-    method: existing ? 'PATCH' : 'POST',
-    headers: {
-      'Content-Type': `multipart/related; boundary=${boundary}`,
-    },
-    body: payload,
-  });
-  const created = (await res.json()) as { id: string };
-  return created.id;
+    const res = await driveFetch(accessToken, url, {
+      method: patchId ? 'PATCH' : 'POST',
+      headers: {
+        'Content-Type': `multipart/related; boundary=${boundary}`,
+      },
+      body: payload,
+    });
+    const saved = (await res.json()) as DriveFileItem;
+    cachedFilesByParent.set(cacheKey, saved);
+    return saved;
+  };
+
+  try {
+    return await upload(existingId);
+  } catch (err) {
+    if (
+      existingId &&
+      err instanceof Error &&
+      err.message.includes('Google Drive API error (404)')
+    ) {
+      cachedFilesByParent.delete(cacheKey);
+      return upload(undefined);
+    }
+    throw err;
+  }
 }
 
 async function blobToDataUrl(blob: Blob): Promise<string> {
@@ -574,55 +731,6 @@ export function resolveDriveImageFileId(
     if (name.startsWith(prefix)) return id;
   }
   return undefined;
-}
-
-function encodeCanonicalEntryPayload(
-  entry: JournalEntry,
-  resolvedTags: JournalTag[],
-  entryImages: JournalImageRecord[]
-): string {
-  let contentDocument: unknown;
-  try {
-    contentDocument = JSON.parse(entry.contentJson);
-  } catch {
-    contentDocument = [{ insert: `${entry.plainText}\n` }];
-  }
-
-  return JSON.stringify(
-    {
-      formatVersion: 1,
-      schemaVersion: 1,
-      app: 'candlebook',
-      schema: 'candlebook.entry.v1',
-      dateKey: entry.entryDateKey,
-      backedUpAt: new Date().toISOString(),
-      entry: {
-        ...entry,
-        contentDocument,
-        syncStatus: 'synced',
-        conflictPayloadJson: null,
-      },
-      tags: resolvedTags.map((t) => ({
-        id: t.id,
-        name: t.name,
-        colorHex: t.color,
-        color: t.color,
-      })),
-      images: entryImages.map((img) => {
-        const ext = extensionFromStoragePath(img.storagePath);
-        return {
-          id: img.id,
-          driveFileName: `${img.id}.${ext}`,
-          originalFilename: img.originalFilename || `chart_crop.${ext}`,
-          width: img.width ?? 0,
-          height: img.height ?? 0,
-          displayWidth: img.displayWidth ?? 420,
-        };
-      }),
-    },
-    null,
-    2
-  );
 }
 
 function parseRemoteEntryPayload(
@@ -779,15 +887,23 @@ export interface RemoteDateImageRef {
 
 export async function fetchAllFromGoogleDrive(
   token: DriveAuthToken,
-  targetUserId: string
+  targetUserId: string,
+  opts?: {
+    knownIndex?: DriveIndexV2Payload;
+    isLocalEntrySynced?: (dateKey: string) => boolean;
+    hasLocalImage?: (imageId: string) => boolean;
+  }
 ): Promise<{
   entries: JournalEntry[];
   entryTags: JournalTag[];
   entryImages: JournalImageRecord[];
   manifest: DriveManifestPayload | null;
+  indexV2: DriveIndexV2Payload | null;
   imageFilesByName: Map<string, string>;
   dateImageFilesByDateKey: Map<string, RemoteDateImageRef[]>;
   entryFileIdsByDateKey: Map<string, string>;
+  legacyDatesNeedingMigration: Set<string>;
+  skippedUnchangedDates: Set<string>;
 }> {
   const rootFolder = await findItemByName(
     token.accessToken,
@@ -801,25 +917,60 @@ export async function fetchAllFromGoogleDrive(
       entryTags: [],
       entryImages: [],
       manifest: null,
+      indexV2: null,
       imageFilesByName: new Map(),
       dateImageFilesByDateKey: new Map(),
       entryFileIdsByDateKey: new Map(),
+      legacyDatesNeedingMigration: new Set(),
+      skippedUnchangedDates: new Set(),
     };
   }
+  cachedFolderIds.set(`root/${ROOT_FOLDER_NAME}`, rootFolder.id);
 
-  let manifest: DriveManifestPayload | null = null;
-  const manifestFile = await findItemByName(
-    token.accessToken,
-    MANIFEST_FILENAME,
-    rootFolder.id
-  );
-  if (manifestFile) {
-    const res = await driveFetch(
-      token.accessToken,
-      `${DRIVE_API}/files/${manifestFile.id}?alt=media`
-    );
-    manifest = (await res.json()) as DriveManifestPayload;
+  const topChildren = await listFolderChildren(token.accessToken, rootFolder.id);
+  let manifestFile: DriveFileItem | undefined;
+  let indexFile: DriveFileItem | undefined;
+  let entriesFolder: DriveFileItem | undefined;
+  let legacyImagesFolder: DriveFileItem | undefined;
+  const legacyYearFolders: DriveFileItem[] = [];
+
+  for (const ch of topChildren) {
+    cachedFilesByParent.set(`${rootFolder.id}/${ch.name}`, ch);
+    if (ch.mimeType === 'application/vnd.google-apps.folder') {
+      cachedFolderIds.set(`${rootFolder.id}/${ch.name}`, ch.id);
+      if (ch.name === ENTRIES_FOLDER_NAME) entriesFolder = ch;
+      else if (ch.name === IMAGES_FOLDER_NAME) legacyImagesFolder = ch;
+      else if (/^\d{4}$/.test(ch.name)) legacyYearFolders.push(ch);
+    } else if (ch.name === INDEX_V2_FILENAME) {
+      indexFile = ch;
+    } else if (ch.name === MANIFEST_FILENAME) {
+      manifestFile = ch;
+    }
   }
+
+  const [indexV2, manifest] = await Promise.all([
+    indexFile
+      ? driveFetch(
+          token.accessToken,
+          `${DRIVE_API}/files/${indexFile.id}?alt=media`
+        )
+          .then((r) => r.json() as Promise<DriveIndexV2Payload>)
+          .catch(() => null)
+      : Promise.resolve<DriveIndexV2Payload | null>(null),
+    manifestFile
+      ? driveFetch(
+          token.accessToken,
+          `${DRIVE_API}/files/${manifestFile.id}?alt=media`
+        )
+          .then((r) => r.json() as Promise<DriveManifestPayload>)
+          .catch(() => null)
+      : Promise.resolve<DriveManifestPayload | null>(null),
+  ]);
+
+  const deletedImageIds = new Set<string>([
+    ...(manifest?.deletedImageIds ?? []),
+    ...(indexV2?.deletedImageIds ?? []),
+  ]);
 
   const imageFilesByName = new Map<string, string>();
   const dateImageFilesByDateKey = new Map<string, RemoteDateImageRef[]>();
@@ -834,12 +985,6 @@ export async function fetchAllFromGoogleDrive(
     }
   };
 
-  const legacyImagesFolder = await findItemByName(
-    token.accessToken,
-    IMAGES_FOLDER_NAME,
-    rootFolder.id,
-    'application/vnd.google-apps.folder'
-  );
   if (legacyImagesFolder) {
     const files = await listFolderChildren(
       token.accessToken,
@@ -850,30 +995,160 @@ export async function fetchAllFromGoogleDrive(
     }
   }
 
-  const entriesByDate = new Map<string, { isDateFolder: boolean; record: ParsedDriveEntryRecord }>();
-  const entryTags: JournalTag[] = [];
-  const entryImages: JournalImageRecord[] = [];
+  const entriesByDate = new Map<string, ParsedDriveEntryRecord>();
   const entryFileIdsByDateKey = new Map<string, string>();
+  const v2DatesPresent = new Set<string>();
+  const legacyDatesNeedingMigration = new Set<string>();
+  const skippedUnchangedDates = new Set<string>();
 
-  const topChildren = await listFolderChildren(
-    token.accessToken,
-    rootFolder.id,
-    `mimeType = 'application/vnd.google-apps.folder'`
-  );
+  const effectiveIndex: Record<string, DriveIndexDateEntry> = {
+    ...(opts?.knownIndex?.entries ?? {}),
+    ...(indexV2?.entries ?? {}),
+  };
 
-  for (const yearFolder of topChildren) {
-    if (!/^\d{4}$/.test(yearFolder.name)) continue;
-    const monthFolders = await listFolderChildren(
+  // 1. Fast V2 scan: Candlebook/entries/YYYY-MM-DD/entry.txt + images/*.webp
+  if (entriesFolder) {
+    const entriesParentId = entriesFolder.id;
+    const dateFolders = await listFolderChildren(
       token.accessToken,
-      yearFolder.id,
+      entriesParentId,
       `mimeType = 'application/vnd.google-apps.folder'`
     );
-    for (const monthFolder of monthFolders) {
-      const monthChildren = await listFolderChildren(
-        token.accessToken,
-        monthFolder.id
-      );
+    const validDateFolders = dateFolders.filter((d) =>
+      /^\d{4}-\d{2}-\d{2}$/.test(d.name)
+    );
+    for (const df of validDateFolders) {
+      cachedFolderIds.set(`${entriesParentId}/${df.name}`, df.id);
+    }
 
+    await runBounded(validDateFolders, 5, async (df) => {
+      const dateKey = df.name;
+      const children = await listFolderChildren(token.accessToken, df.id);
+      let txtFile: DriveFileItem | undefined;
+      let imgsDir: DriveFileItem | undefined;
+
+      for (const dc of children) {
+        cachedFilesByParent.set(`${df.id}/${dc.name}`, dc);
+        if (
+          dc.mimeType === 'application/vnd.google-apps.folder' &&
+          dc.name === IMAGES_FOLDER_NAME
+        ) {
+          imgsDir = dc;
+          cachedFolderIds.set(`${df.id}/${IMAGES_FOLDER_NAME}`, dc.id);
+        } else if (dc.name === ENTRY_TXT_FILENAME) {
+          txtFile = dc;
+        } else if (/\.(webp|png|jpe?g)$/i.test(dc.name)) {
+          imageFilesByName.set(dc.name, dc.id);
+          addDateImage(dateKey, dc);
+        }
+      }
+
+      if (imgsDir) {
+        const imgs = await listFolderChildren(token.accessToken, imgsDir.id);
+        for (const f of imgs) {
+          cachedFilesByParent.set(`${imgsDir.id}/${f.name}`, f);
+          imageFilesByName.set(f.name, f.id);
+          addDateImage(dateKey, f);
+          if (!/\.webp$/i.test(f.name)) {
+            legacyDatesNeedingMigration.add(dateKey);
+          }
+        }
+      }
+
+      if (txtFile) {
+        v2DatesPresent.add(dateKey);
+        entryFileIdsByDateKey.set(dateKey, txtFile.id);
+        const cachedIdx = opts?.knownIndex?.entries?.[dateKey];
+        const dateImgs = dateImageFilesByDateKey.get(dateKey) ?? [];
+        const hasMissingLocalImg =
+          opts?.hasLocalImage != null &&
+          dateImgs.some(
+            (rf) =>
+              !deletedImageIds.has(rf.imageId) &&
+              !opts.hasLocalImage!(rf.imageId)
+          );
+
+        if (
+          cachedIdx?.modifiedTime &&
+          txtFile.modifiedTime &&
+          cachedIdx.modifiedTime === txtFile.modifiedTime &&
+          opts?.isLocalEntrySynced?.(dateKey) &&
+          !hasMissingLocalImg
+        ) {
+          skippedUnchangedDates.add(dateKey);
+          return;
+        }
+
+        const txtRes = await driveFetch(
+          token.accessToken,
+          `${DRIVE_API}/files/${txtFile.id}?alt=media`
+        );
+        const rawTxt = await txtRes.text();
+        const parsedTxt = parseDriveTxtEntry(rawTxt, {
+          fallbackDateKey: dateKey,
+          fallbackModifiedUtc: txtFile.modifiedTime,
+        });
+        if (parsedTxt) {
+          const entryId = parsedTxt.entryId;
+          const healed = healToInFlowDocument(parsedTxt.contentJson);
+          const idxEntry = effectiveIndex[dateKey] ?? {};
+          idxEntry.txtFileId = txtFile.id;
+          idxEntry.modifiedTime = txtFile.modifiedTime;
+          idxEntry.contentHash = parsedTxt.contentHash;
+          effectiveIndex[dateKey] = idxEntry;
+
+          entriesByDate.set(dateKey, {
+            entry: {
+              id: entryId,
+              userId: targetUserId,
+              entryDateKey: parsedTxt.entryDateKey,
+              title: parsedTxt.title,
+              contentJson: healed.contentJson,
+              plainText: parsedTxt.plainText || healed.plainText,
+              mood: parsedTxt.mood,
+              showMarginLine: parsedTxt.showMarginLine,
+              tagIds: parsedTxt.tagIds,
+              createdAt: parsedTxt.createdAtUtc,
+              updatedAt: parsedTxt.updatedAtUtc,
+              baseUpdatedAt: parsedTxt.updatedAtUtc,
+              syncStatus: 'synced',
+              conflictPayloadJson: null,
+              deletedAt: null,
+            },
+            tags: [],
+            images: parsedTxt.images.map((im) => ({
+              id: im.id,
+              userId: targetUserId,
+              entryId,
+              storagePath: `${targetUserId}/${entryId}/${im.id}.webp`,
+              originalFilename: `${im.id}.webp`,
+              width: null,
+              height: null,
+              displayWidth: im.width,
+              createdAt: parsedTxt.createdAtUtc,
+              deletedAt: null,
+              syncStatus: 'synced',
+            })),
+          });
+        }
+      }
+    });
+  }
+
+  // 2. Non-destructive legacy reader: Candlebook/<YYYY>/<YYYY-MM>/<YYYY-MM-DD>/
+  if (legacyYearFolders.length > 0) {
+    const monthFolders: DriveFileItem[] = [];
+    await runBounded(legacyYearFolders, 4, async (yf) => {
+      const months = await listFolderChildren(
+        token.accessToken,
+        yf.id,
+        `mimeType = 'application/vnd.google-apps.folder'`
+      );
+      monthFolders.push(...months);
+    });
+
+    await runBounded(monthFolders, 5, async (mf) => {
+      const monthChildren = await listFolderChildren(token.accessToken, mf.id);
       for (const item of monthChildren) {
         if (item.mimeType === 'application/vnd.google-apps.folder') {
           if (item.name === IMAGES_FOLDER_NAME) {
@@ -885,8 +1160,14 @@ export async function fetchAllFromGoogleDrive(
             }
             continue;
           }
-          // Date-wise folder (<YYYY-MM-DD>)
           if (/^\d{4}-\d{2}-\d{2}$/.test(item.name)) {
+            const dateKey = item.name;
+            if (
+              v2DatesPresent.has(dateKey) &&
+              effectiveIndex[dateKey]?.migratedFromLegacy
+            ) {
+              continue;
+            }
             const dateChildren = await listFolderChildren(
               token.accessToken,
               item.id
@@ -898,12 +1179,16 @@ export async function fetchAllFromGoogleDrive(
               ) {
                 const imgs = await listFolderChildren(token.accessToken, dc.id);
                 for (const f of imgs) {
-                  imageFilesByName.set(f.name, f.id);
-                  addDateImage(item.name, f);
+                  if (!imageFilesByName.has(f.name)) {
+                    imageFilesByName.set(f.name, f.id);
+                  }
+                  addDateImage(dateKey, f);
                 }
               } else if (/\.(webp|png|jpe?g)$/i.test(dc.name)) {
-                imageFilesByName.set(dc.name, dc.id);
-                addDateImage(item.name, dc);
+                if (!imageFilesByName.has(dc.name)) {
+                  imageFilesByName.set(dc.name, dc.id);
+                }
+                addDateImage(dateKey, dc);
               } else if (dc.name.endsWith('.candlebook.v1.json')) {
                 const entryRes = await driveFetch(
                   token.accessToken,
@@ -914,16 +1199,29 @@ export async function fetchAllFromGoogleDrive(
                   targetUserId
                 );
                 if (parsed) {
-                  entryFileIdsByDateKey.set(parsed.entry.entryDateKey, dc.id);
-                  entriesByDate.set(parsed.entry.entryDateKey, {
-                    isDateFolder: true,
-                    record: parsed,
-                  });
+                  const existing = entriesByDate.get(parsed.entry.entryDateKey);
+                  if (
+                    !existing ||
+                    parsed.entry.updatedAt > existing.entry.updatedAt
+                  ) {
+                    entriesByDate.set(parsed.entry.entryDateKey, parsed);
+                    entryFileIdsByDateKey.set(parsed.entry.entryDateKey, dc.id);
+                  }
+                  if (!v2DatesPresent.has(parsed.entry.entryDateKey)) {
+                    legacyDatesNeedingMigration.add(parsed.entry.entryDateKey);
+                  }
                 }
               }
             }
           }
         } else if (item.name.endsWith('.candlebook.v1.json')) {
+          const guess = item.name.slice(0, 10);
+          if (
+            v2DatesPresent.has(guess) &&
+            effectiveIndex[guess]?.migratedFromLegacy
+          ) {
+            continue;
+          }
           const entryRes = await driveFetch(
             token.accessToken,
             `${DRIVE_API}/files/${item.id}?alt=media`
@@ -932,23 +1230,31 @@ export async function fetchAllFromGoogleDrive(
             (await entryRes.json()) as Record<string, unknown>,
             targetUserId
           );
-          if (parsed && !entriesByDate.has(parsed.entry.entryDateKey)) {
-            entryFileIdsByDateKey.set(parsed.entry.entryDateKey, item.id);
-            entriesByDate.set(parsed.entry.entryDateKey, {
-              isDateFolder: false,
-              record: parsed,
-            });
+          if (parsed) {
+            const existing = entriesByDate.get(parsed.entry.entryDateKey);
+            if (
+              !existing ||
+              parsed.entry.updatedAt > existing.entry.updatedAt
+            ) {
+              entriesByDate.set(parsed.entry.entryDateKey, parsed);
+              entryFileIdsByDateKey.set(parsed.entry.entryDateKey, item.id);
+            }
+            if (!v2DatesPresent.has(parsed.entry.entryDateKey)) {
+              legacyDatesNeedingMigration.add(parsed.entry.entryDateKey);
+            }
           }
         }
       }
-    }
+    });
   }
 
   const entries: JournalEntry[] = [];
-  for (const { record } of entriesByDate.values()) {
-    entries.push(record.entry);
-    entryTags.push(...record.tags);
-    entryImages.push(...record.images);
+  const entryTags: JournalTag[] = [];
+  const entryImages: JournalImageRecord[] = [];
+  for (const rec of entriesByDate.values()) {
+    entries.push(rec.entry);
+    entryTags.push(...rec.tags);
+    entryImages.push(...rec.images);
   }
 
   return {
@@ -956,9 +1262,12 @@ export async function fetchAllFromGoogleDrive(
     entryTags,
     entryImages,
     manifest,
+    indexV2,
     imageFilesByName,
     dateImageFilesByDateKey,
     entryFileIdsByDateKey,
+    legacyDatesNeedingMigration,
+    skippedUnchangedDates,
   };
 }
 
@@ -1011,30 +1320,66 @@ async function ensureDateFolderId(
   dateKey: string
 ): Promise<string> {
   const rootId = await ensureFolder(accessToken, ROOT_FOLDER_NAME);
-  const year = dateKey.slice(0, 4);
-  const monthKey = dateKey.slice(0, 7);
-  const yearId = await ensureFolder(accessToken, year, rootId);
-  const monthId = await ensureFolder(accessToken, monthKey, yearId);
-  return ensureFolder(accessToken, dateKey, monthId);
+  const entriesId = await ensureFolder(accessToken, ENTRIES_FOLDER_NAME, rootId);
+  return ensureFolder(accessToken, dateKey, entriesId);
 }
 
 export async function pushEntryToDrive(
   token: DriveAuthToken,
   entry: JournalEntry,
   resolvedTags: JournalTag[] = [],
-  entryImages: JournalImageRecord[] = []
-): Promise<void> {
+  entryImages: JournalImageRecord[] = [],
+  knownFileId?: string
+): Promise<{ fileId: string; modifiedTime?: string; contentHash: string }> {
+  void resolvedTags;
   const dateFolderId = await ensureDateFolderId(
     token.accessToken,
     entry.entryDateKey
   );
+  const healed = healToInFlowDocument(entry.contentJson);
+  const healedEntry: JournalEntry = healed.changed
+    ? {
+        ...entry,
+        contentJson: healed.contentJson,
+        plainText: entry.plainText.trim() || healed.plainText,
+      }
+    : entry;
 
-  await upsertMultipartFile(token.accessToken, {
-    name: `${entry.entryDateKey}.candlebook.v1.json`,
+  const extraRefs = entryImages.map((im) => ({
+    id: im.id,
+    path: `images/${im.id}.webp`,
+    preset:
+      (im.displayWidth ?? 360) <= 270
+        ? ('S' as const)
+        : (im.displayWidth ?? 360) <= 460
+          ? ('M' as const)
+          : ('L' as const),
+    width: im.displayWidth ?? 360,
+  }));
+
+  const txtBody = serializeEntryToDriveTxt(healedEntry, extraRefs);
+  const uploaded = await upsertMultipartFile(token.accessToken, {
+    name: ENTRY_TXT_FILENAME,
     parentId: dateFolderId,
-    mimeType: 'application/json',
-    body: encodeCanonicalEntryPayload(entry, resolvedTags, entryImages),
+    mimeType: 'text/plain; charset=utf-8',
+    body: txtBody,
+    knownFileId,
   });
+
+  const contentHash = computeContentHash({
+    entryDateKey: healedEntry.entryDateKey,
+    title: healedEntry.title,
+    contentJson: healedEntry.contentJson,
+    plainText: healedEntry.plainText,
+    mood: healedEntry.mood,
+    showMarginLine: healedEntry.showMarginLine,
+  });
+
+  return {
+    fileId: uploaded.id,
+    modifiedTime: uploaded.modifiedTime,
+    contentHash,
+  };
 }
 
 export async function deleteDriveEntryFile(
@@ -1053,6 +1398,30 @@ export async function deleteDriveEntryFile(
     'application/vnd.google-apps.folder'
   );
   if (!root) return;
+
+  const entriesFolder = await findItemByName(
+    token.accessToken,
+    ENTRIES_FOLDER_NAME,
+    root.id,
+    'application/vnd.google-apps.folder'
+  );
+  if (entriesFolder) {
+    const v2Date = await findItemByName(
+      token.accessToken,
+      dateKey,
+      entriesFolder.id,
+      'application/vnd.google-apps.folder'
+    );
+    if (v2Date) {
+      const txtFile = await findItemByName(
+        token.accessToken,
+        ENTRY_TXT_FILENAME,
+        v2Date.id
+      );
+      if (txtFile) await deleteDriveFileById(token.accessToken, txtFile.id);
+    }
+  }
+
   const yearFolder = await findItemByName(
     token.accessToken,
     dateKey.slice(0, 4),
@@ -1094,8 +1463,17 @@ export async function pushImageToDrive(
   token: DriveAuthToken,
   imageId: string,
   blobOrDataUrl: Blob | string,
-  dateKey?: string
-): Promise<{ extension: string; mimeType: string }> {
+  dateKey?: string,
+  knownFileId?: string
+): Promise<{
+  extension: string;
+  mimeType: string;
+  fileId: string;
+  modifiedTime?: string;
+  convertedBlob: Blob;
+  width?: number;
+  height?: number;
+}> {
   const parentBaseId = dateKey
     ? await ensureDateFolderId(token.accessToken, dateKey)
     : await ensureFolder(token.accessToken, ROOT_FOLDER_NAME);
@@ -1104,18 +1482,69 @@ export async function pushImageToDrive(
     IMAGES_FOLDER_NAME,
     parentBaseId
   );
-  const blob =
+
+  let uploadBlob: Blob;
+  let extension = 'webp';
+  let mimeType = 'image/webp';
+  let width: number | undefined;
+  let height: number | undefined;
+
+  const rawBlob =
     typeof blobOrDataUrl === 'string'
       ? await (await fetch(blobOrDataUrl)).blob()
       : blobOrDataUrl;
-  const fmt = detectImageFormatFromBlob(blob);
-  await upsertMultipartFile(token.accessToken, {
-    name: `${imageId}.${fmt.extension}`,
+  const rawBytes = new Uint8Array(await rawBlob.arrayBuffer());
+
+  if (isWebpBytes(rawBytes) && rawBytes.length <= 280 * 1024) {
+    uploadBlob = rawBlob;
+  } else {
+    try {
+      const converted = await convertImageToWebp(rawBlob);
+      uploadBlob = converted.blob;
+      extension = converted.extension;
+      mimeType = converted.mimeType;
+      width = converted.width;
+      height = converted.height;
+    } catch {
+      const fmt = detectImageFormatFromBlob(rawBlob);
+      uploadBlob = rawBlob;
+      extension = fmt.extension;
+      mimeType = fmt.mimeType;
+    }
+  }
+
+  const fileName = `${imageId}.${extension}`;
+  const uploaded = await upsertMultipartFile(token.accessToken, {
+    name: fileName,
     parentId: imagesFolderId,
-    mimeType: fmt.mimeType,
-    body: blob,
+    mimeType,
+    body: uploadBlob,
+    knownFileId,
   });
-  return fmt;
+
+  return {
+    extension,
+    mimeType,
+    fileId: uploaded.id,
+    modifiedTime: uploaded.modifiedTime,
+    convertedBlob: uploadBlob,
+    width,
+    height,
+  };
+}
+
+export async function pushIndexV2ToDrive(
+  token: DriveAuthToken,
+  index: DriveIndexV2Payload
+): Promise<string> {
+  const rootId = await ensureFolder(token.accessToken, ROOT_FOLDER_NAME);
+  const saved = await upsertMultipartFile(token.accessToken, {
+    name: INDEX_V2_FILENAME,
+    parentId: rootId,
+    mimeType: 'application/json',
+    body: JSON.stringify(index),
+  });
+  return saved.id;
 }
 
 export async function pushManifestToDrive(
@@ -1143,12 +1572,13 @@ export async function pushManifestToDrive(
     deletedTagIds: opts.deletedTagIds,
     deletedImageIds: opts.deletedImageIds,
   };
-  return upsertMultipartFile(token.accessToken, {
+  const saved = await upsertMultipartFile(token.accessToken, {
     name: MANIFEST_FILENAME,
     parentId: rootId,
     mimeType: 'application/json',
     body: JSON.stringify(manifest, null, 2),
   });
+  return saved.id;
 }
 
 // ---------------------------------------------------------------------------
@@ -1163,98 +1593,101 @@ export async function backupAllToGoogleDrive(
   const tags = await localStore.getAllTags(userId);
   const images = await localStore.getAllImages(userId);
   const tagById = new Map(tags.map((t) => [t.id, t]));
-
-  const rootId = await ensureFolder(token.accessToken, ROOT_FOLDER_NAME);
-  const yearFolders = new Map<string, string>();
-  const monthFolders = new Map<string, string>();
-  const dateFolders = new Map<string, string>();
+  const localIndex = loadLocalDriveIndex(userId);
 
   let imagesBackedUp = 0;
 
-  for (const entry of entries) {
-    const year = entry.entryDateKey.slice(0, 4);
-    const monthKey = entry.entryDateKey.slice(0, 7);
-
-    let yearId = yearFolders.get(year);
-    if (!yearId) {
-      yearId = await ensureFolder(token.accessToken, year, rootId);
-      yearFolders.set(year, yearId);
-    }
-    let monthId = monthFolders.get(monthKey);
-    if (!monthId) {
-      monthId = await ensureFolder(token.accessToken, monthKey, yearId);
-      monthFolders.set(monthKey, monthId);
-    }
-    let dateId = dateFolders.get(entry.entryDateKey);
-    if (!dateId) {
-      dateId = await ensureFolder(
-        token.accessToken,
-        entry.entryDateKey,
-        monthId
-      );
-      dateFolders.set(entry.entryDateKey, dateId);
-    }
-
+  await runBounded(entries, 4, async (entry) => {
     const entryImages = images.filter((im) => im.entryId === entry.id);
-    if (entryImages.length > 0) {
-      const dateImagesId = await ensureFolder(
-        token.accessToken,
-        IMAGES_FOLDER_NAME,
-        dateId
-      );
-      for (const img of entryImages) {
-        const blob = await localStore.getImageBlob(img.id);
-        if (!blob) continue;
-        const fmt = detectImageFormatFromBlob(blob);
-        await upsertMultipartFile(token.accessToken, {
-          name: `${img.id}.${fmt.extension}`,
-          parentId: dateImagesId,
-          mimeType: fmt.mimeType,
-          body: blob,
-        });
-        await localStore.upsertImageRecord({
-          ...img,
-          storagePath: `${userId}/${entry.id}/${img.id}.${fmt.extension}`,
-          syncStatus: 'synced',
-        });
-        imagesBackedUp += 1;
+    const syncedImgs: JournalImageRecord[] = [];
+    const idxEntry = localIndex.entries[entry.entryDateKey] ?? { images: {} };
+    if (!idxEntry.images) idxEntry.images = {};
+
+    await runBounded(entryImages, 3, async (img) => {
+      const blob = await localStore.getImageBlob(img.id);
+      if (!blob) {
+        syncedImgs.push(img);
+        return;
       }
-    }
+      const existingRemoteImg = idxEntry.images?.[img.id];
+      const pushedImg = await pushImageToDrive(
+        token,
+        img.id,
+        blob,
+        entry.entryDateKey,
+        existingRemoteImg?.fileId
+      );
+      await localStore.saveImageBlob(img.id, pushedImg.convertedBlob);
+      const nextImg: JournalImageRecord = {
+        ...img,
+        storagePath: `${userId}/${entry.id}/${img.id}.${pushedImg.extension}`,
+        width: pushedImg.width ?? img.width,
+        height: pushedImg.height ?? img.height,
+        syncStatus: 'synced',
+      };
+      await localStore.upsertImageRecord(nextImg);
+      idxEntry.images![img.id] = {
+        id: img.id,
+        fileId: pushedImg.fileId,
+        name: `${img.id}.${pushedImg.extension}`,
+        modifiedTime: pushedImg.modifiedTime,
+      };
+      syncedImgs.push(nextImg);
+      imagesBackedUp += 1;
+    });
 
-    const resolvedTags = entry.tagIds
-      .map((id) => tagById.get(id))
-      .filter((t): t is JournalTag => Boolean(t));
-
-    const syncedEntry: JournalEntry = {
+    const healedDoc = healToInFlowDocument(entry.contentJson, {
+      extraImages: syncedImgs,
+    });
+    const healedEntry: JournalEntry = {
       ...entry,
+      contentJson: healedDoc.contentJson,
+      plainText: entry.plainText.trim() || healedDoc.plainText,
       baseUpdatedAt: entry.updatedAt,
       syncStatus: 'synced',
       conflictPayloadJson: null,
     };
-    await localStore.upsertEntry(syncedEntry);
+    await localStore.upsertEntry(healedEntry);
 
-    await upsertMultipartFile(token.accessToken, {
-      name: `${entry.entryDateKey}.candlebook.v1.json`,
-      parentId: dateId,
-      mimeType: 'application/json',
-      body: encodeCanonicalEntryPayload(syncedEntry, resolvedTags, entryImages),
-    });
-  }
+    const resolvedTags = healedEntry.tagIds
+      .map((id) => tagById.get(id))
+      .filter((t): t is JournalTag => Boolean(t));
+
+    const pushed = await pushEntryToDrive(
+      token,
+      healedEntry,
+      resolvedTags,
+      syncedImgs,
+      idxEntry.txtFileId
+    );
+    idxEntry.txtFileId = pushed.fileId;
+    idxEntry.modifiedTime = pushed.modifiedTime;
+    idxEntry.contentHash = pushed.contentHash;
+    localIndex.entries[entry.entryDateKey] = idxEntry;
+  });
 
   const completedAt = new Date().toISOString();
-  const manifestId = await pushManifestToDrive(token, {
-    entriesCount: entries.length,
-    tags,
-    images,
-    deletedEntryIds: [],
-    deletedTagIds: [],
-    deletedImageIds: [],
-  });
+  localIndex.lastSyncAtUtc = completedAt;
+  localIndex.lastSyncAtIst = toIstIsoString(completedAt);
+  localIndex.tags = tags.map((t) => ({ ...t, syncStatus: 'synced' }));
+  saveLocalDriveIndex(userId, localIndex);
+
+  const [indexFileId, manifestId] = await Promise.all([
+    pushIndexV2ToDrive(token, localIndex),
+    pushManifestToDrive(token, {
+      entriesCount: entries.length,
+      tags,
+      images,
+      deletedEntryIds: localIndex.deletedEntryIds ?? [],
+      deletedTagIds: localIndex.deletedTagIds ?? [],
+      deletedImageIds: localIndex.deletedImageIds ?? [],
+    }),
+  ]);
 
   return {
     entriesBackedUp: entries.length,
     imagesBackedUp,
-    manifestFileId: manifestId,
+    manifestFileId: indexFileId || manifestId,
     completedAt,
   };
 }
@@ -1269,11 +1702,12 @@ export async function restoreFromGoogleDrive(
     entryTags,
     entryImages,
     manifest,
+    indexV2,
     imageFilesByName,
     dateImageFilesByDateKey,
   } = await fetchAllFromGoogleDrive(token, userId);
 
-  if (!manifest && remoteEntries.length === 0) {
+  if (!manifest && !indexV2 && remoteEntries.length === 0) {
     throw new Error('No Candlebook backup folder found on Google Drive.');
   }
 
@@ -1285,6 +1719,7 @@ export async function restoreFromGoogleDrive(
 
   const allTagsMap = new Map<string, JournalTag>();
   for (const t of manifest?.tags ?? []) allTagsMap.set(t.id, t);
+  for (const t of indexV2?.tags ?? []) allTagsMap.set(t.id, t);
   for (const t of entryTags) allTagsMap.set(t.id, t);
 
   for (const t of allTagsMap.values()) {
@@ -1292,7 +1727,10 @@ export async function restoreFromGoogleDrive(
     restoredTags += 1;
   }
 
-  const deletedImageIds = new Set(manifest?.deletedImageIds ?? []);
+  const deletedImageIds = new Set([
+    ...(manifest?.deletedImageIds ?? []),
+    ...(indexV2?.deletedImageIds ?? []),
+  ]);
   const allImagesMap = new Map<string, JournalImageRecord>();
   for (const im of manifest?.images ?? []) allImagesMap.set(im.id, im);
   for (const im of entryImages) allImagesMap.set(im.id, im);
@@ -1309,7 +1747,7 @@ export async function restoreFromGoogleDrive(
         originalFilename: ref.name,
         width: null,
         height: null,
-        displayWidth: 340,
+        displayWidth: 360,
         createdAt: `${dateKey}T00:00:00.000Z`,
         deletedAt: null,
         syncStatus: 'synced',
@@ -1317,116 +1755,139 @@ export async function restoreFromGoogleDrive(
     }
   }
 
+  const imagesByDate = new Map<string, JournalImageRecord[]>();
+  const remoteEntryById = new Map(remoteEntries.map((e) => [e.id, e]));
+  await runBounded(
+    Array.from(allImagesMap.values()).filter(
+      (im) => !im.deletedAt && !deletedImageIds.has(im.id)
+    ),
+    4,
+    async (imgMeta) => {
+      const ownerRemote = remoteEntryById.get(imgMeta.entryId);
+      const dateKey =
+        ownerRemote?.entryDateKey ?? toIstDateKey(imgMeta.createdAt);
+      const existingLocal = await localStore.getEntryByDateKey(userId, dateKey);
+      const targetEntryId = existingLocal?.id ?? imgMeta.entryId;
+
+      let ext = extensionFromStoragePath(imgMeta.storagePath);
+      const existingBlob = await localStore.getImageBlob(imgMeta.id);
+      if (existingBlob) {
+        ext = detectImageFormatFromBlob(existingBlob).extension;
+      } else {
+        const driveId = resolveDriveImageFileId(imageFilesByName, imgMeta.id);
+        if (driveId) {
+          const downloaded = await downloadDriveImageBlob(token, driveId);
+          if (downloaded) {
+            ext = detectImageFormatFromBlob(downloaded).extension;
+            await localStore.saveImageBlob(imgMeta.id, downloaded);
+          }
+        }
+      }
+
+      const savedImg: JournalImageRecord = {
+        ...imgMeta,
+        userId,
+        entryId: targetEntryId,
+        storagePath: `${userId}/${targetEntryId}/${imgMeta.id}.${ext}`,
+        syncStatus: 'synced',
+      };
+      await localStore.upsertImageRecord(savedImg);
+      const list = imagesByDate.get(dateKey) ?? [];
+      list.push(savedImg);
+      imagesByDate.set(dateKey, list);
+      restoredImages += 1;
+    }
+  );
+
   for (const remoteEntry of remoteEntries) {
+    const extraDateImgs = imagesByDate.get(remoteEntry.entryDateKey) ?? [];
+    const healedRemote = healToInFlowDocument(remoteEntry.contentJson, {
+      extraImages: extraDateImgs,
+      deletedImageIds,
+    });
+    const cleanRemote: JournalEntry = {
+      ...remoteEntry,
+      contentJson: healedRemote.contentJson,
+      plainText: remoteEntry.plainText.trim() || healedRemote.plainText,
+    };
+
     const existing = await localStore.getEntryByDateKey(
       userId,
-      remoteEntry.entryDateKey
+      cleanRemote.entryDateKey
     );
 
     if (!existing) {
-      await localStore.upsertEntry(remoteEntry);
+      await localStore.upsertEntry(cleanRemote);
       restoredEntries += 1;
-    } else if (conflictMode === 'skipExisting') {
+      continue;
+    }
+
+    const healedLocal = healToInFlowDocument(existing.contentJson, {
+      extraImages: extraDateImgs,
+      deletedImageIds,
+    });
+    const outcome = evaluateSyncMerge({
+      entryDateKey: existing.entryDateKey,
+      localTitle: existing.title,
+      localContentJson: healedLocal.contentJson,
+      localPlainText: existing.plainText.trim() || healedLocal.plainText,
+      localMood: existing.mood,
+      localMargin: existing.showMarginLine,
+      localUpdatedAt: existing.updatedAt,
+      localBaseUpdatedAt: existing.baseUpdatedAt,
+      localHasPendingEdits:
+        existing.syncStatus === 'pendingUpsert' ||
+        existing.syncStatus === 'conflict',
+      remoteTitle: cleanRemote.title,
+      remoteContentJson: cleanRemote.contentJson,
+      remotePlainText: cleanRemote.plainText,
+      remoteMood: cleanRemote.mood,
+      remoteMargin: cleanRemote.showMarginLine,
+      remoteUpdatedAt: cleanRemote.updatedAt,
+      flagDivergentWhenBothNonEmpty:
+        conflictMode === 'preserveLocalMarkConflict' &&
+        existing.syncStatus !== 'synced',
+    });
+
+    if (outcome === 'identical') {
+      if (healedLocal.changed || existing.syncStatus === 'conflict') {
+        await localStore.upsertEntry({
+          ...existing,
+          contentJson: healedLocal.contentJson,
+          plainText: existing.plainText.trim() || healedLocal.plainText,
+          syncStatus: 'synced',
+          conflictPayloadJson: null,
+        });
+      }
+      skippedEntries += 1;
+    } else if (outcome === 'adoptRemote') {
+      await localStore.upsertEntry({
+        ...cleanRemote,
+        id: existing.id,
+        syncStatus: 'synced',
+        conflictPayloadJson: null,
+      });
+      restoredEntries += 1;
+    } else if (outcome === 'keepLocal' || conflictMode === 'skipExisting') {
       skippedEntries += 1;
     } else {
       const conflictPayload = JSON.stringify({
-        title: remoteEntry.title,
-        contentJson: remoteEntry.contentJson,
-        plainText: remoteEntry.plainText,
-        mood: remoteEntry.mood,
-        showMarginLine: remoteEntry.showMarginLine,
-        tagIds: remoteEntry.tagIds,
-        updatedAt: remoteEntry.updatedAt,
+        title: cleanRemote.title,
+        contentJson: cleanRemote.contentJson,
+        plainText: cleanRemote.plainText,
+        mood: cleanRemote.mood,
+        showMarginLine: cleanRemote.showMarginLine,
+        tagIds: cleanRemote.tagIds,
+        updatedAt: cleanRemote.updatedAt,
       });
       await localStore.upsertEntry({
         ...existing,
+        contentJson: healedLocal.contentJson,
         syncStatus: 'conflict',
         conflictPayloadJson: conflictPayload,
       });
       conflictsCreated += 1;
     }
-  }
-
-  // Always restore missing images linked cleanly to local entry IDs
-  const localEntriesAfter = await localStore.getAllEntries(userId);
-  const localEntryById = new Map(localEntriesAfter.map((e) => [e.id, e]));
-  const localEntryByDate = new Map(
-    localEntriesAfter.map((e) => [e.entryDateKey, e])
-  );
-  const remoteEntryById = new Map(remoteEntries.map((e) => [e.id, e]));
-
-  for (const imgMeta of allImagesMap.values()) {
-    if (imgMeta.deletedAt || deletedImageIds.has(imgMeta.id)) continue;
-    const remoteOwner = remoteEntryById.get(imgMeta.entryId);
-    const localOwner =
-      localEntryById.get(imgMeta.entryId) ??
-      (remoteOwner ? localEntryByDate.get(remoteOwner.entryDateKey) : undefined) ??
-      localEntryByDate.get(imgMeta.createdAt.slice(0, 10));
-    const targetEntryId = localOwner?.id ?? imgMeta.entryId;
-
-    let ext = extensionFromStoragePath(imgMeta.storagePath);
-    const existingBlob = await localStore.getImageBlob(imgMeta.id);
-    if (existingBlob) {
-      ext = detectImageFormatFromBlob(existingBlob).extension;
-    } else {
-      const driveId = resolveDriveImageFileId(imageFilesByName, imgMeta.id);
-      if (driveId) {
-        const downloadedBlob = await downloadDriveImageBlob(token, driveId);
-        if (downloadedBlob) {
-          ext = detectImageFormatFromBlob(downloadedBlob).extension;
-          await localStore.saveImageBlob(imgMeta.id, downloadedBlob);
-        }
-      }
-    }
-    await localStore.upsertImageRecord({
-      ...imgMeta,
-      userId,
-      entryId: targetEntryId,
-      storagePath: `${userId}/${targetEntryId}/${imgMeta.id}.${ext}`,
-      syncStatus: 'synced',
-    });
-    if (localOwner) {
-      const decodedOwner = decodeNotebookDocument(localOwner.contentJson);
-      const inlineIds = new Set(
-        extractInlineImagesFromOps(decodedOwner.ops).map((ii) => ii.imageId)
-      );
-      if (
-        !inlineIds.has(imgMeta.id) &&
-        !decodedOwner.canvasImages.some((c) => c.imageId === imgMeta.id)
-      ) {
-        const ratio =
-          imgMeta.width && imgMeta.height && imgMeta.height > 0
-            ? imgMeta.width / imgMeta.height
-            : 1.5;
-        const w = imgMeta.displayWidth ?? 320;
-        const h = Math.round(w / Math.max(0.2, ratio));
-        const maxY = decodedOwner.canvasImages.reduce(
-          (acc, c) => Math.max(acc, c.y + c.height + 16),
-          24
-        );
-        const maxZ = decodedOwner.canvasImages.reduce(
-          (acc, c) => Math.max(acc, c.zIndex),
-          0
-        );
-        localOwner.contentJson = encodeNotebookDocument(decodedOwner.ops, [
-          ...decodedOwner.canvasImages,
-          {
-            id: imgMeta.id,
-            imageId: imgMeta.id,
-            storagePath: `${userId}/${targetEntryId}/${imgMeta.id}.${ext}`,
-            x: localOwner.showMarginLine ? 64 : 24,
-            y: maxY,
-            width: w,
-            height: h,
-            lockAspectRatio: true,
-            aspectRatio: ratio,
-            zIndex: maxZ + 1,
-          },
-        ]);
-        await localStore.upsertEntry(localOwner);
-      }
-    }
-    restoredImages += 1;
   }
 
   return {

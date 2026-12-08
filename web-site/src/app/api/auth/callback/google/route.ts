@@ -63,6 +63,7 @@ export async function GET(req: NextRequest) {
     const tokenData = (await tokenRes.json()) as {
       access_token?: string;
       refresh_token?: string;
+      id_token?: string;
       expires_in?: number;
       scope?: string;
       error?: string;
@@ -89,14 +90,37 @@ export async function GET(req: NextRequest) {
       userRes.ok ? await userRes.json() : {}
     ) as Record<string, unknown>;
 
-    const email = typeof userInfo.email === 'string' ? userInfo.email : null;
-    const name = typeof userInfo.name === 'string' ? userInfo.name : null;
+    let idClaims: Record<string, unknown> = {};
+    if (tokenData.id_token) {
+      try {
+        const parts = tokenData.id_token.split('.');
+        if (parts.length >= 2) {
+          idClaims = JSON.parse(
+            Buffer.from(parts[1], 'base64url').toString('utf8')
+          ) as Record<string, unknown>;
+        }
+      } catch {
+        idClaims = {};
+      }
+    }
+
+    const email =
+      (typeof userInfo.email === 'string' && userInfo.email) ||
+      (typeof idClaims.email === 'string' && idClaims.email) ||
+      null;
+    const name =
+      (typeof userInfo.name === 'string' && userInfo.name) ||
+      (typeof idClaims.name === 'string' && idClaims.name) ||
+      null;
     const avatarUrl =
-      typeof userInfo.picture === 'string' ? userInfo.picture : null;
+      (typeof userInfo.picture === 'string' && userInfo.picture) ||
+      (typeof idClaims.picture === 'string' && idClaims.picture) ||
+      null;
     const sub =
-      typeof userInfo.sub === 'string'
-        ? userInfo.sub
-        : email || 'google-user';
+      (typeof userInfo.sub === 'string' && userInfo.sub) ||
+      (typeof idClaims.sub === 'string' && idClaims.sub) ||
+      email ||
+      'google-user';
 
     const existing = unsealSession(
       req.cookies.get(SESSION_COOKIE)?.value,

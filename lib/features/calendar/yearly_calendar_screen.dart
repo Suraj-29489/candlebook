@@ -163,7 +163,7 @@ class _MiniMonthCard extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    final now = DateTime.now();
+    final now = JournalDateUtils.todayIst();
     final isCurrentMonth = now.year == year && now.month == month;
     final daysInMonth = DateTime(year, month + 1, 0).day;
     final firstWeekdayOffset = (DateTime(year, month, 1).weekday - 1) % 7;

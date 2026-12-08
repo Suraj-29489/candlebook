@@ -35,10 +35,12 @@ class GoogleDriveAccountInfo {
   const GoogleDriveAccountInfo({
     required this.email,
     required this.displayName,
+    this.avatarUrl,
   });
 
   final String email;
   final String displayName;
+  final String? avatarUrl;
 }
 
 enum RestoreConflictStrategy {
@@ -99,7 +101,7 @@ class BackupHistoryItem {
 
   static BackupHistoryItem? tryFromJson(dynamic raw) {
     if (raw is! Map) return null;
-    final ts = DateTime.tryParse((raw['timestamp'] as String?) ?? '')?.toLocal();
+    final ts = DateTime.tryParse((raw['timestamp'] as String?) ?? '')?.toUtc();
     final summary = (raw['summary'] as String?) ?? '';
     if (ts == null || summary.isEmpty) return null;
     return BackupHistoryItem(
@@ -123,6 +125,9 @@ class ParsedEntryBackup {
     required this.updatedAt,
     required this.tags,
     required this.images,
+    this.tagIds = const [],
+    this.contentHash,
+    this.isLegacyJson = false,
   });
 
   final String entryDateKey;
@@ -135,6 +140,9 @@ class ParsedEntryBackup {
   final DateTime updatedAt;
   final List<BackedUpTag> tags;
   final List<BackedUpImageMeta> images;
+  final List<String> tagIds;
+  final String? contentHash;
+  final bool isLegacyJson;
 }
 
 class BackedUpTag {
@@ -376,6 +384,9 @@ class CandlebookBackupCodec {
       }
     }
 
+    final rawTagIds = (entryMap['tagIds'] as List?) ?? const [];
+    final tagIds = rawTagIds.map((e) => e.toString()).where((s) => s.isNotEmpty).toList();
+
     final now = DateTime.now().toUtc();
     return ParsedEntryBackup(
       entryDateKey: dateKey,
@@ -394,6 +405,8 @@ class CandlebookBackupCodec {
           now,
       tags: tags,
       images: images,
+      tagIds: tagIds,
+      isLegacyJson: true,
     );
   }
 

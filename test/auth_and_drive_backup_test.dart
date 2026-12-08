@@ -126,12 +126,19 @@ void main() {
 
     final createdFolders = <String>[];
     final uploadedNames = <String>[];
-    final mockFilesById = <String, ({String name, String mimeType, String? parentId, Uint8List? bytes})>{};
+    var deleteRequests = 0;
+    final mockFilesById = <String, ({String name, String mimeType, String? parentId, Uint8List? bytes, String modifiedTime})>{};
     var nextId = 1;
+    var clockCounter = 1;
 
     final fakeAuth = _FakeDriveAuthGateway();
     final mockHttp = MockClient((request) async {
       final path = request.url.path;
+      if (request.method == 'DELETE') {
+        deleteRequests++;
+        return http.Response('', 204);
+      }
+
       if (request.method == 'GET' && path == '/drive/v3/files') {
         final q = request.url.queryParameters['q'] ?? '';
         // Folder lookup by name + parent
@@ -146,7 +153,12 @@ void main() {
           final parentOk = wantParent == null ||
               (wantParent == 'root' ? v.parentId == null : v.parentId == wantParent);
           return nameOk && parentOk;
-        }).map((e) => {'id': e.key, 'name': e.value.name, 'mimeType': e.value.mimeType}).toList();
+        }).map((e) => {
+              'id': e.key,
+              'name': e.value.name,
+              'mimeType': e.value.mimeType,
+              'modifiedTime': e.value.modifiedTime,
+            }).toList();
 
         return http.Response(jsonEncode({'files': matched}), 200);
       }
@@ -167,14 +179,19 @@ void main() {
         final id = 'folder_${nextId++}';
         final name = meta['name'] as String;
         final parents = (meta['parents'] as List?)?.cast<String>();
+        final modTime = '2026-12-05T12:00:${(clockCounter++).toString().padLeft(2, '0')}Z';
         mockFilesById[id] = (
           name: name,
           mimeType: meta['mimeType'] as String,
           parentId: parents?.firstOrNull,
           bytes: null,
+          modifiedTime: modTime,
         );
         createdFolders.add(name);
-        return http.Response(jsonEncode({'id': id, 'name': name, 'mimeType': meta['mimeType']}), 200);
+        return http.Response(
+          jsonEncode({'id': id, 'name': name, 'mimeType': meta['mimeType'], 'modifiedTime': modTime}),
+          200,
+        );
       }
 
       if ((request.method == 'POST' || request.method == 'PATCH') &&
@@ -186,20 +203,36 @@ void main() {
         final metaPart = parts[1].split('\r\n\r\n').last.trim();
         final meta = jsonDecode(metaPart) as Map<String, dynamic>;
         final payloadRaw = parts[2].split('\r\n\r\n').skip(1).join('\r\n\r\n');
-        final trimmedPayload = payloadRaw.substring(0, payloadRaw.length - 2);
-        final payloadBytes = Uint8List.fromList(latin1.encode(trimmedPayload));
+        // Handle optional trailing '--' on last boundary split
+        var endTrim = payloadRaw.length;
+        if (payloadRaw.endsWith('\r\n--')) {
+          endTrim -= 4;
+        } else if (payloadRaw.endsWith('\r\n')) {
+          endTrim -= 2;
+        }
+        final payloadBytes = Uint8List.fromList(latin1.encode(payloadRaw.substring(0, endTrim)));
 
         final fileId = request.method == 'PATCH' ? path.split('/').last : 'file_${nextId++}';
         final parents = (meta['parents'] as List?)?.cast<String>();
         final existing = mockFilesById[fileId];
+        final modTime = '2026-12-05T12:00:${(clockCounter++).toString().padLeft(2, '0')}Z';
         mockFilesById[fileId] = (
           name: meta['name'] as String,
           mimeType: meta['mimeType'] as String,
           parentId: parents?.firstOrNull ?? existing?.parentId,
           bytes: payloadBytes,
+          modifiedTime: modTime,
         );
         uploadedNames.add(meta['name'] as String);
-        return http.Response(jsonEncode({'id': fileId, 'name': meta['name']}), 200);
+        return http.Response(
+          jsonEncode({
+            'id': fileId,
+            'name': meta['name'],
+            'mimeType': meta['mimeType'],
+            'modifiedTime': modTime,
+          }),
+          200,
+        );
       }
 
       return http.Response('Unexpected ${request.method} ${request.url}', 400);
@@ -210,13 +243,15 @@ void main() {
     final backupSummary = await drive.backupEntries(repo: repo, userId: userId);
     expect(backupSummary.backedUpEntries, 1);
     expect(backupSummary.uploadedImages, 1);
-    expect(createdFolders, ['Candlebook', '2026', '2026-12', '2026-12-05', 'images']);
-    expect(uploadedNames, contains('2026-12-05.candlebook.v1.json'));
-    expect(uploadedNames, contains('candlebook-manifest.v1.json'));
+    expect(createdFolders, ['Candlebook', 'entries', '2026-12-05', 'images']);
+    expect(uploadedNames, contains('entry.txt'));
+    expect(uploadedNames, contains('candlebook-index.v2.json'));
+    expect(deleteRequests, 0);
 
-    // Re-running backup must reuse existing folders without creating duplicates
-    await drive.backupEntries(repo: repo, userId: userId);
-    expect(createdFolders.length, 5);
+    // Re-running incremental backup must skip unchanged entry/image without extra uploads or folders
+    final deltaSummary = await drive.backupEntries(repo: repo, userId: userId);
+    expect(createdFolders.length, 4);
+    expect(deltaSummary.uploadedImages, 0);
 
     // Restore into a fresh empty local store
     final restoreDb = AppDatabase.forTesting(NativeDatabase.memory());
@@ -230,7 +265,7 @@ void main() {
     expect(restoredEntry, isNotNull);
     expect(restoredEntry!.title, 'NY Session Playbook');
     expect(restoredEntry.mood, 'Disciplined');
-    expect(restoredEntry.contentJson, contains('canvasImages'));
+    expect(restoredEntry.contentJson, contains('candlebook_image'));
     expect(restoredEntry.contentJson, contains('#F7E396'));
 
     // Non-destructive check: modify local entry and ensure skipExisting does not overwrite
@@ -262,6 +297,190 @@ void main() {
     expect(conflicted!.title, 'Local Edited Title');
     expect(conflicted.syncStatus, EntrySyncStatus.conflict);
     expect(conflicted.remoteConflictVersion?.title, 'NY Session Playbook');
+  });
+
+  test('Legacy V1 Dec 7 backup restores non-destructively, heals 2nd image into flow, and keeps V1 files untouched',
+      () async {
+    final mockFiles = <String, ({String name, String mimeType, String? parentId, Uint8List? bytes, String modifiedTime})>{
+      'root_cb': (
+        name: 'Candlebook',
+        mimeType: 'application/vnd.google-apps.folder',
+        parentId: null,
+        bytes: null,
+        modifiedTime: '2026-12-07T18:00:00Z',
+      ),
+      'f_2026': (
+        name: '2026',
+        mimeType: 'application/vnd.google-apps.folder',
+        parentId: 'root_cb',
+        bytes: null,
+        modifiedTime: '2026-12-07T18:00:00Z',
+      ),
+      'f_2026_12': (
+        name: '2026-12',
+        mimeType: 'application/vnd.google-apps.folder',
+        parentId: 'f_2026',
+        bytes: null,
+        modifiedTime: '2026-12-07T18:00:00Z',
+      ),
+      'f_2026_12_07': (
+        name: '2026-12-07',
+        mimeType: 'application/vnd.google-apps.folder',
+        parentId: 'f_2026_12',
+        bytes: null,
+        modifiedTime: '2026-12-07T18:00:00Z',
+      ),
+      'f_2026_12_07_imgs': (
+        name: 'images',
+        mimeType: 'application/vnd.google-apps.folder',
+        parentId: 'f_2026_12_07',
+        bytes: null,
+        modifiedTime: '2026-12-07T18:00:00Z',
+      ),
+      'v1_json': (
+        name: '2026-12-07.candlebook.v1.json',
+        mimeType: 'application/json',
+        parentId: 'f_2026_12_07',
+        bytes: utf8.encode(jsonEncode({
+          'formatVersion': 1,
+          'app': 'Candlebook',
+          'dateKey': '2026-12-07',
+          'entry': {
+            'id': 'entry-dec7',
+            'entryDateKey': '2026-12-07',
+            'title': 'Dec 7 Session',
+            'plainText':
+                'Held London low and scaled into NY session with discipline.',
+            'mood': 'Disciplined',
+            'showMarginLine': true,
+            'updatedAt': '2026-12-07T16:30:00.000Z',
+            'contentJson': jsonEncode({
+              'version': 2,
+              'delta': [
+                {
+                  'insert':
+                      'Held London low and scaled into NY session with discipline.\n'
+                },
+                {
+                  'insert': {
+                    'candlebook_image': {
+                      'imageId': 'dec7-img-1',
+                      'displayWidth': 420
+                    }
+                  }
+                },
+                {'insert': '\n'}
+              ],
+              'canvasImages': [
+                {
+                  'imageId': 'dec7-img-2',
+                  'x': 30,
+                  'y': 220,
+                  'width': 320,
+                  'height': 180
+                }
+              ],
+            }),
+          },
+          'images': [
+            {
+              'id': 'dec7-img-1',
+              'storagePath': 'legacy/dec7_1.png',
+              'originalFilename': 'dec7_1.png',
+              'width': 40,
+              'height': 30,
+              'displayWidth': 420,
+              'createdAt': '2026-12-07T15:00:00.000Z',
+            },
+            {
+              'id': 'dec7-img-2',
+              'storagePath': 'legacy/dec7_2.png',
+              'originalFilename': 'dec7_2.png',
+              'width': 40,
+              'height': 30,
+              'displayWidth': 320,
+              'createdAt': '2026-12-07T15:05:00.000Z',
+            },
+          ],
+        })),
+        modifiedTime: '2026-12-07T16:30:00Z',
+      ),
+      'v1_img1': (
+        name: 'dec7-img-1.png',
+        mimeType: 'image/png',
+        parentId: 'f_2026_12_07_imgs',
+        bytes: _testPngBytes(),
+        modifiedTime: '2026-12-07T16:30:00Z',
+      ),
+      'v1_img2': (
+        name: 'dec7-img-2.png',
+        mimeType: 'image/png',
+        parentId: 'f_2026_12_07_imgs',
+        bytes: _testPngBytes(),
+        modifiedTime: '2026-12-07T16:30:00Z',
+      ),
+    };
+
+    var deleteCount = 0;
+    final mockHttp = MockClient((request) async {
+      final path = request.url.path;
+      if (request.method == 'DELETE') {
+        deleteCount++;
+        return http.Response('', 204);
+      }
+      if (request.method == 'GET' && path == '/drive/v3/files') {
+        final q = request.url.queryParameters['q'] ?? '';
+        final nameMatch = RegExp(r"name = '([^']+)'").firstMatch(q);
+        final parentMatch = RegExp(r"'([^']+)' in parents").firstMatch(q);
+        final wantName = nameMatch?.group(1);
+        final wantParent = parentMatch?.group(1);
+        final matched = mockFiles.entries
+            .where((e) =>
+                (wantName == null || e.value.name == wantName) &&
+                (wantParent == null ||
+                    (wantParent == 'root'
+                        ? e.value.parentId == null
+                        : e.value.parentId == wantParent)))
+            .map((e) => {
+                  'id': e.key,
+                  'name': e.value.name,
+                  'mimeType': e.value.mimeType,
+                  'modifiedTime': e.value.modifiedTime,
+                })
+            .toList();
+        return http.Response(jsonEncode({'files': matched}), 200);
+      }
+      if (request.method == 'GET' &&
+          path.startsWith('/drive/v3/files/') &&
+          request.url.queryParameters['alt'] == 'media') {
+        final id = path.split('/').last;
+        final file = mockFiles[id];
+        return file?.bytes != null
+            ? http.Response.bytes(file!.bytes!, 200)
+            : http.Response('Not Found', 404);
+      }
+      return http.Response('Unexpected ${request.method} ${request.url}', 400);
+    });
+
+    final db = AppDatabase.forTesting(NativeDatabase.memory());
+    final repo = JournalRepository(localStore: LocalJournalStore(db));
+    final drive = GoogleDriveService(
+      authGateway: _FakeDriveAuthGateway(),
+      httpClient: mockHttp,
+    );
+
+    final summary = await drive.restoreFromDrive(repo: repo, userId: 'local-guest');
+    expect(summary.restoredEntries, 1);
+    expect(summary.restoredImages, 2);
+    expect(deleteCount, 0);
+
+    final dec7 = await repo.getEntryByDate('local-guest', DateTime(2026, 12, 7));
+    expect(dec7, isNotNull);
+    expect(dec7!.title, 'Dec 7 Session');
+    expect(dec7.plainText, contains('Held London low'));
+    expect(dec7.contentJson, contains('dec7-img-1'));
+    expect(dec7.contentJson, contains('dec7-img-2'));
+    expect(dec7.contentJson, isNot(contains('canvasImages')));
   });
 
   test('GoogleDriveService handles 403 storageQuotaExceeded and 401 authExpired',

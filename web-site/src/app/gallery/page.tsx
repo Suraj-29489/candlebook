@@ -7,7 +7,7 @@ import { AppShell } from '@/components/AppShell';
 import { NotebookPageCard } from '@/components/PaperCanvas';
 import { useCandlebook } from '@/lib/CandlebookContext';
 import { APP_CONSTANTS } from '@/lib/constants';
-import { formatShortDate, fromDateKey } from '@/lib/dateUtils';
+import { formatShortDate, fromDateKey, toIstDateKey } from '@/lib/dateUtils';
 import { decodeNotebookDocument, extractInlineImagesFromOps } from '@/lib/notebookCodec';
 import { JournalEntry, JournalImageRecord } from '@/types/journal';
 
@@ -46,7 +46,7 @@ export default function GalleryPage() {
       seenIds.add(img.id);
       const entry =
         entryById.get(img.entryId) ?? entryByImageId.get(img.id);
-      const dateKey = entry?.entryDateKey || img.createdAt.slice(0, 10);
+      const dateKey = entry?.entryDateKey || toIstDateKey(img.createdAt);
       const existing = groups.get(dateKey);
       if (existing) {
         existing.items.push(img);

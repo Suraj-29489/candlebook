@@ -1,8 +1,21 @@
 import {
   CanvasImageItem,
   DecodedNotebookDocument,
+  JournalImageRecord,
   QuillDeltaOp,
 } from '@/types/journal';
+
+export type { QuillDeltaOp };
+
+export type ImageSizePreset = 'S' | 'M' | 'L';
+
+export interface CandlebookImageBlockPayload {
+  imageId: string;
+  storagePath?: string;
+  displayWidth: number;
+  sizePreset: ImageSizePreset;
+  caption?: string;
+}
 
 export interface InlineDocumentImage {
   imageId: string;
@@ -10,10 +23,118 @@ export interface InlineDocumentImage {
   mimeType: string;
   extension: 'webp' | 'png' | 'jpg';
   isDataUri: boolean;
+  storagePath?: string;
+  displayWidth?: number;
+  sizePreset?: ImageSizePreset;
+}
+
+const ALLOWED_INLINE_ATTRS = new Set([
+  'bold',
+  'italic',
+  'underline',
+  'strike',
+  'code',
+  'color',
+  'background',
+  'header',
+  'size',
+  'list',
+  'align',
+  'script',
+  'indent',
+  'blockquote',
+  'code-block',
+  'link',
+  'font',
+  'direction',
+  'small',
+  'line-height',
+]);
+
+export function sizePresetFromWidth(width?: number | null): ImageSizePreset {
+  const w = typeof width === 'number' && Number.isFinite(width) ? width : 420;
+  if (w <= 280) return 'S';
+  if (w <= 480) return 'M';
+  return 'L';
+}
+
+export function widthForSizePreset(preset: ImageSizePreset): number {
+  switch (preset) {
+    case 'S':
+      return 260;
+    case 'L':
+      return 640;
+    case 'M':
+    default:
+      return 420;
+  }
 }
 
 export function defaultDeltaOps(): QuillDeltaOp[] {
   return [{ insert: '\n' }];
+}
+
+export function normalizeImageBlockPayload(raw: unknown): CandlebookImageBlockPayload | null {
+  let obj: Record<string, unknown> | null = null;
+  if (typeof raw === 'string' && raw.trim()) {
+    try {
+      const parsed = JSON.parse(raw);
+      if (parsed && typeof parsed === 'object') {
+        obj = parsed as Record<string, unknown>;
+      }
+    } catch {
+      return null;
+    }
+  } else if (raw && typeof raw === 'object') {
+    obj = raw as Record<string, unknown>;
+  }
+  if (!obj) return null;
+
+  const imageId = String(obj.imageId ?? obj.id ?? '').trim();
+  if (!imageId) return null;
+
+  const rawWidth = Number(obj.displayWidth ?? obj.width ?? 420);
+  const displayWidth =
+    Number.isFinite(rawWidth) && rawWidth > 0
+      ? Math.min(720, Math.max(180, Math.round(rawWidth)))
+      : 420;
+  const rawPreset = String(obj.sizePreset ?? '').trim().toUpperCase();
+  const sizePreset: ImageSizePreset =
+    rawPreset === 'S' || rawPreset === 'M' || rawPreset === 'L'
+      ? rawPreset
+      : sizePresetFromWidth(displayWidth);
+
+  const storagePath =
+    typeof obj.storagePath === 'string' && obj.storagePath.trim()
+      ? obj.storagePath.trim()
+      : undefined;
+  const caption =
+    typeof obj.caption === 'string' && obj.caption.trim()
+      ? obj.caption.trim()
+      : undefined;
+
+  return {
+    imageId,
+    ...(storagePath ? { storagePath } : {}),
+    displayWidth,
+    sizePreset,
+    ...(caption ? { caption } : {}),
+  };
+}
+
+function sanitizeOpAttributes(
+  raw: Record<string, unknown> | undefined
+): Record<string, unknown> | undefined {
+  if (!raw || typeof raw !== 'object') return undefined;
+  const clean: Record<string, unknown> = {};
+  for (const [k, v] of Object.entries(raw)) {
+    if (v === null || v === undefined || v === false) continue;
+    // Strip floating / absolute / erratic layout attributes (`float`, `position`,
+    // `style`, `x`, `y`, `width`, `height`, `top`, `left`, `zIndex`, etc.)
+    if (!ALLOWED_INLINE_ATTRS.has(k)) continue;
+    clean[k] = v;
+  }
+  return Object.keys(clean).length > 0 ? clean : undefined;
 }
 
 export function normalizeDeltaOps(raw: unknown): QuillDeltaOp[] {
@@ -22,19 +143,62 @@ export function normalizeDeltaOps(raw: unknown): QuillDeltaOp[] {
   }
   const ops: QuillDeltaOp[] = [];
   for (const item of raw) {
-    if (item && typeof item === 'object' && 'insert' in item) {
-      const rec = item as Record<string, unknown>;
-      const insertVal = rec.insert;
-      if (typeof insertVal === 'string' || (insertVal && typeof insertVal === 'object')) {
-        ops.push({
-          insert: insertVal as string | Record<string, unknown>,
-          ...(rec.attributes && typeof rec.attributes === 'object'
-            ? { attributes: rec.attributes as Record<string, unknown> }
-            : {}),
-        });
+    if (!item || typeof item !== 'object' || !('insert' in item)) continue;
+    const rec = item as Record<string, unknown>;
+    const insertVal = rec.insert;
+
+    if (typeof insertVal === 'string') {
+      const cleanAttrs = sanitizeOpAttributes(
+        rec.attributes as Record<string, unknown> | undefined
+      );
+      ops.push({
+        insert: insertVal,
+        ...(cleanAttrs ? { attributes: cleanAttrs } : {}),
+      });
+      continue;
+    }
+
+    if (insertVal && typeof insertVal === 'object') {
+      const ins = insertVal as Record<string, unknown>;
+
+      // Unpack Flutter Quill `custom` embed payloads (`candlebook_divider`, `candlebook_image`)
+      let normalizedInsert: Record<string, unknown> = ins;
+      if (typeof ins.custom === 'string') {
+        try {
+          const parsed = JSON.parse(ins.custom) as Record<string, unknown>;
+          if ('candlebook_divider' in parsed) {
+            normalizedInsert = { candlebook_divider: true };
+          } else if ('candlebook_image' in parsed) {
+            const payload = normalizeImageBlockPayload(parsed.candlebook_image);
+            if (!payload) continue;
+            normalizedInsert = { candlebook_image: payload };
+          }
+        } catch {
+          // leave as-is if unrecognized
+        }
+      } else if ('candlebook_image' in ins) {
+        const payload = normalizeImageBlockPayload(ins.candlebook_image);
+        if (!payload) continue;
+        normalizedInsert = { candlebook_image: payload };
+      } else if ('candlebook_divider' in ins) {
+        normalizedInsert = { candlebook_divider: true };
+      } else if (typeof ins.image === 'string') {
+        const src = ins.image.trim();
+        if (!src) continue;
+        normalizedInsert = { image: src };
       }
+
+      // Ensure every block embed sits cleanly on its own line in flow
+      if (ops.length > 0) {
+        const prev = ops[ops.length - 1];
+        if (typeof prev.insert !== 'string' || !prev.insert.endsWith('\n')) {
+          ops.push({ insert: '\n' });
+        }
+      }
+      ops.push({ insert: normalizedInsert });
     }
   }
+
   if (ops.length === 0) {
     return defaultDeltaOps();
   }
@@ -57,8 +221,10 @@ export function normalizeCanvasImageItem(raw: unknown): CanvasImageItem | null {
   if (!imageId) return null;
   const id =
     typeof r.id === 'string' && r.id.trim() ? r.id.trim() : imageId;
-  const width = typeof r.width === 'number' && Number.isFinite(r.width) ? r.width : 240;
-  const height = typeof r.height === 'number' && Number.isFinite(r.height) ? r.height : 160;
+  const width =
+    typeof r.width === 'number' && Number.isFinite(r.width) ? r.width : 240;
+  const height =
+    typeof r.height === 'number' && Number.isFinite(r.height) ? r.height : 160;
   const rawAspect =
     typeof r.aspectRatio === 'number' && r.aspectRatio > 0
       ? r.aspectRatio
@@ -87,12 +253,17 @@ export function normalizeCanvasImageItem(raw: unknown): CanvasImageItem | null {
   };
 }
 
-export function decodeNotebookDocument(rawJson: string | null | undefined): DecodedNotebookDocument {
+export function decodeNotebookDocument(
+  rawJson: string | null | undefined
+): DecodedNotebookDocument {
   if (!rawJson || !rawJson.trim()) {
     return { ops: defaultDeltaOps(), canvasImages: [] };
   }
   try {
-    const parsed = JSON.parse(rawJson);
+    let parsed: unknown = JSON.parse(rawJson);
+    if (typeof parsed === 'string' && parsed.trim()) {
+      parsed = JSON.parse(parsed);
+    }
     if (Array.isArray(parsed)) {
       return {
         ops: normalizeDeltaOps(parsed),
@@ -125,9 +296,97 @@ export function decodeNotebookDocument(rawJson: string | null | undefined): Deco
   return { ops: defaultDeltaOps(), canvasImages: [] };
 }
 
+/**
+ * Self-healing document sanitizer:
+ * 1. Normalizes malformed or floating image attributes into locked-in-flow
+ *    `candlebook_image` block embeds.
+ * 2. Migrates any legacy `canvasImages` (like Dec 7's 2nd floating image)
+ *    cleanly into in-flow block nodes at the end of `ops` and clears `canvasImages`.
+ * 3. Cross-checks non-deleted `extraImages` associated with the date and cleanly
+ *    re-anchors any missing/orphaned image at the end of `ops` without deleting it.
+ */
+export function healToInFlowDocument(
+  rawJson: string | null | undefined,
+  opts: {
+    extraImages?: JournalImageRecord[];
+    deletedImageIds?: Set<string>;
+  } = {}
+): {
+  ops: QuillDeltaOp[];
+  contentJson: string;
+  plainText: string;
+  changed: boolean;
+} {
+  const decoded = decodeNotebookDocument(rawJson);
+  const ops = [...decoded.ops];
+  let changed = decoded.canvasImages.length > 0;
+  const deletedIds = opts.deletedImageIds ?? new Set<string>();
+
+  const existingIds = new Set(
+    extractInlineImagesFromOps(ops).map((ii) => ii.imageId)
+  );
+
+  const appendBlock = (
+    imageId: string,
+    storagePath?: string,
+    displayWidth?: number | null
+  ) => {
+    if (!imageId || deletedIds.has(imageId) || existingIds.has(imageId)) return;
+    existingIds.add(imageId);
+    if (ops.length > 0) {
+      const last = ops[ops.length - 1];
+      if (typeof last.insert !== 'string' || !last.insert.endsWith('\n')) {
+        ops.push({ insert: '\n' });
+      }
+    }
+    const w =
+      typeof displayWidth === 'number' && Number.isFinite(displayWidth)
+        ? Math.min(680, Math.max(200, Math.round(displayWidth)))
+        : 420;
+    ops.push({
+      insert: {
+        candlebook_image: {
+          imageId,
+          ...(storagePath ? { storagePath } : {}),
+          displayWidth: w,
+          sizePreset: sizePresetFromWidth(w),
+        },
+      },
+    });
+    ops.push({ insert: '\n' });
+    changed = true;
+  };
+
+  if (decoded.canvasImages.length > 0) {
+    const sorted = [...decoded.canvasImages].sort((a, b) =>
+      a.y !== b.y ? a.y - b.y : a.zIndex - b.zIndex
+    );
+    for (const ci of sorted) {
+      appendBlock(ci.imageId, ci.storagePath, ci.width);
+    }
+  }
+
+  for (const img of opts.extraImages ?? []) {
+    if (img.deletedAt) continue;
+    appendBlock(img.id, img.storagePath, img.displayWidth);
+  }
+
+  const normalizedOps = normalizeDeltaOps(ops);
+  const encoded = encodeNotebookDocument(normalizedOps, []);
+  if (encoded !== rawJson) {
+    changed = true;
+  }
+  return {
+    ops: normalizedOps,
+    contentJson: encoded,
+    plainText: deltaToPlainText(normalizedOps),
+    changed,
+  };
+}
+
 export function encodeNotebookDocument(
   ops: QuillDeltaOp[],
-  canvasImages: CanvasImageItem[]
+  canvasImages: CanvasImageItem[] = []
 ): string {
   const normalizedOps = normalizeDeltaOps(ops);
   const normalizedImages = canvasImages.map((img) => ({
@@ -275,34 +534,43 @@ export function extractInlineImagesFromOps(
         : ins.candlebook_image;
 
     if (customPayload) {
-      const parsed =
-        typeof customPayload === 'string'
-          ? (() => {
-              try {
-                return JSON.parse(customPayload) as Record<string, unknown>;
-              } catch {
-                return null;
-              }
-            })()
-          : (customPayload as Record<string, unknown>);
-      const imgId =
-        parsed && typeof parsed.imageId === 'string'
-          ? parsed.imageId.trim()
-          : '';
-      if (imgId && !seen.has(imgId)) {
-        seen.add(imgId);
+      const normalized = normalizeImageBlockPayload(customPayload);
+      if (normalized && !seen.has(normalized.imageId)) {
+        seen.add(normalized.imageId);
         out.push({
-          imageId: imgId,
-          src: `candlebook://image/${imgId}`,
+          imageId: normalized.imageId,
+          src: `candlebook://image/${normalized.imageId}`,
           mimeType: 'image/webp',
           extension: 'webp',
           isDataUri: false,
+          storagePath: normalized.storagePath,
+          displayWidth: normalized.displayWidth,
+          sizePreset: normalized.sizePreset,
         });
       }
     }
   }
 
   return out;
+}
+
+export function extractAllImageIdsFromContent(rawJson: string | null | undefined): string[] {
+  const decoded = decodeNotebookDocument(rawJson);
+  const seen = new Set<string>();
+  const ids: string[] = [];
+  for (const ii of extractInlineImagesFromOps(decoded.ops)) {
+    if (!seen.has(ii.imageId)) {
+      seen.add(ii.imageId);
+      ids.push(ii.imageId);
+    }
+  }
+  for (const ci of decoded.canvasImages) {
+    if (!seen.has(ci.imageId)) {
+      seen.add(ci.imageId);
+      ids.push(ci.imageId);
+    }
+  }
+  return ids;
 }
 
 export function deltaToPlainText(ops: QuillDeltaOp[]): string {
@@ -320,32 +588,33 @@ export function mergeNotebookDocuments(
   localJson: string,
   remoteJson: string
 ): { contentJson: string; plainText: string } {
-  const localDoc = decodeNotebookDocument(localJson);
-  const remoteDoc = decodeNotebookDocument(remoteJson);
+  const localHealed = healToInFlowDocument(localJson);
+  const remoteHealed = healToInFlowDocument(remoteJson);
+  const localIds = new Set(
+    extractInlineImagesFromOps(localHealed.ops).map((i) => i.imageId)
+  );
+
+  // Deduplicate any image embeds in remoteOps that are already in localOps
+  const dedupedRemoteOps = remoteHealed.ops.filter((op) => {
+    const imgs = extractInlineImagesFromOps([op]);
+    if (imgs.length === 0) return true;
+    return imgs.some((im) => !localIds.has(im.imageId));
+  });
+
   const mergedOps: QuillDeltaOp[] = [
-    ...localDoc.ops,
+    ...localHealed.ops,
     { insert: '\n' },
     { insert: { candlebook_divider: true } },
-    { insert: '\n— Synced from another device —\n', attributes: { italic: true } },
-    ...remoteDoc.ops,
+    {
+      insert: '\n— Merged Version From Other Device —\n',
+      attributes: { italic: true },
+    },
+    ...dedupedRemoteOps,
   ];
-  const seenImageIds = new Set(localDoc.canvasImages.map((img) => img.imageId));
-  let nextZ =
-    localDoc.canvasImages.reduce((acc, item) => Math.max(acc, item.zIndex), 0) + 1;
-  const maxY =
-    localDoc.canvasImages.reduce((acc, item) => Math.max(acc, item.y + item.height), 0) +
-    24;
-  const appendedRemote = remoteDoc.canvasImages
-    .filter((item) => !seenImageIds.has(item.imageId))
-    .map((item) => ({
-      ...item,
-      y: item.y + maxY,
-      zIndex: nextZ++,
-    }));
 
-  const canvasImages = [...localDoc.canvasImages, ...appendedRemote];
+  const normalized = normalizeDeltaOps(mergedOps);
   return {
-    contentJson: encodeNotebookDocument(mergedOps, canvasImages),
-    plainText: deltaToPlainText(mergedOps),
+    contentJson: encodeNotebookDocument(normalized, []),
+    plainText: deltaToPlainText(normalized),
   };
 }

@@ -12,6 +12,7 @@ import 'package:candlebook/shared/providers/app_providers.dart';
 import 'package:candlebook/shared/widgets/app_brand_icon.dart';
 import 'package:candlebook/shared/widgets/paper_background.dart';
 import 'package:candlebook/shared/widgets/sync_status_badge.dart';
+import 'package:candlebook/shared/widgets/user_avatar.dart';
 
 /// Unified Settings experience for Android and Website:
 /// 1. Profile (Google account, sign-in status, sign out)
@@ -208,7 +209,7 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
     try {
       final bytes =
           await ref.read(googleDriveBackupProvider.notifier).buildExportBytes();
-      final dateKey = JournalDateUtils.toDateKey(DateTime.now());
+      final dateKey = JournalDateUtils.toDateKey(JournalDateUtils.todayIst());
       final savedUri = await FilePicker.saveFile(
         dialogTitle: 'Export ${AppConstants.journalPageTitle} Archive',
         fileName: 'candlebook-backup-$dateKey.v1.json',
@@ -264,10 +265,7 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
   }
 
   String _formatTimestamp(DateTime dt) {
-    final local = dt.toLocal();
-    return '${JournalDateUtils.formatShortDate(local)} at '
-        '${local.hour.toString().padLeft(2, '0')}:'
-        '${local.minute.toString().padLeft(2, '0')}';
+    return JournalDateUtils.formatIstDateTime(dt);
   }
 
   @override
@@ -275,6 +273,8 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
     final user = ref.watch(activeUserProvider);
     final syncState = ref.watch(syncControllerProvider);
     final driveState = ref.watch(googleDriveBackupProvider);
+    final isOnline = ref.watch(onlineStatusProvider);
+    final bgSettings = ref.watch(backgroundSettingsProvider);
     final prefs = ref.watch(appPreferencesProvider);
     final width = MediaQuery.sizeOf(context).width;
     final isWide = width >= 820;
@@ -351,25 +351,15 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
                           const SizedBox(height: 14),
                           Row(
                             children: [
-                              CircleAvatar(
+                              UserAvatar(
+                                avatarUrl:
+                                    user.isLocalOnly ? null : user.avatarUrl,
+                                displayName: user.displayName,
+                                fallbackInitial: user.displayName.isNotEmpty
+                                    ? user.displayName[0]
+                                    : 'C',
                                 radius: 26,
-                                backgroundColor: AppColors.deepBrown,
-                                backgroundImage: (user.avatarUrl != null &&
-                                        user.avatarUrl!.isNotEmpty)
-                                    ? NetworkImage(user.avatarUrl!)
-                                    : null,
-                                child: (user.avatarUrl == null ||
-                                        user.avatarUrl!.isEmpty)
-                                    ? Text(
-                                        user.displayName.isNotEmpty
-                                            ? user.displayName[0].toUpperCase()
-                                            : 'C',
-                                        style: AppTheme.serifStyle(
-                                          fontSize: 22,
-                                          color: AppColors.notebookWhite,
-                                        ),
-                                      )
-                                    : null,
+                                fontSize: 22,
                               ),
                               const SizedBox(width: 14),
                               Expanded(
@@ -623,7 +613,7 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
                                 ),
                                 child: Text(
                                   driveState.isConnected
-                                      ? 'Connected'
+                                      ? (isOnline ? 'Connected · Online' : 'Connected · Offline')
                                       : 'Not connected',
                                   style: AppTheme.sansStyle(
                                     fontSize: 11.5,
@@ -955,6 +945,30 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
                             onChanged: (v) => ref
                                 .read(appPreferencesProvider.notifier)
                                 .setAutoSaveEnabled(v),
+                          ),
+                          SwitchListTile(
+                            contentPadding: EdgeInsets.zero,
+                            title: const Text('Daily IST journal reminders'),
+                            subtitle: const Text(
+                              '8:00 AM IST greeting & 10:00 PM IST missing-entry reminder',
+                            ),
+                            value: bgSettings.notificationsEnabled,
+                            activeThumbColor: AppColors.deepBrown,
+                            onChanged: (v) => ref
+                                .read(backgroundSettingsProvider.notifier)
+                                .setNotificationsEnabled(v),
+                          ),
+                          SwitchListTile(
+                            contentPadding: EdgeInsets.zero,
+                            title: const Text('Background Google Drive sync'),
+                            subtitle: const Text(
+                              'Flush pending entries and pull latest IST notes via WorkManager',
+                            ),
+                            value: bgSettings.backgroundSyncEnabled,
+                            activeThumbColor: AppColors.deepBrown,
+                            onChanged: (v) => ref
+                                .read(backgroundSettingsProvider.notifier)
+                                .setBackgroundSyncEnabled(v),
                           ),
                           const Divider(height: 20),
                           Text(

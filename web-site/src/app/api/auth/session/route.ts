@@ -57,6 +57,30 @@ export async function GET(req: NextRequest) {
     updatedCookie = true;
   }
 
+  // Backfill profile avatar/name if missing on existing sessions
+  if (session.accessToken && (!session.avatarUrl || !session.name)) {
+    try {
+      const uRes = await fetch('https://www.googleapis.com/oauth2/v3/userinfo', {
+        headers: { Authorization: `Bearer ${session.accessToken}` },
+      });
+      if (uRes.ok) {
+        const u = (await uRes.json()) as Record<string, unknown>;
+        const pic = typeof u.picture === 'string' ? u.picture : null;
+        const n = typeof u.name === 'string' ? u.name : null;
+        if ((pic && pic !== session.avatarUrl) || (n && !session.name)) {
+          session = {
+            ...session,
+            avatarUrl: pic || session.avatarUrl,
+            name: session.name || n,
+          };
+          updatedCookie = true;
+        }
+      }
+    } catch {
+      // ignore non-fatal userinfo backfill failure
+    }
+  }
+
   const res = NextResponse.json({
     authenticated: true,
     configured: true,
